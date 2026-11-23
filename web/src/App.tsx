@@ -34,7 +34,6 @@ import { groupLinksByStrength } from "./ui/links";
 import { nextSearchIndex } from "./ui/search";
 import { sheetSwipeDirection } from "./ui/sheet-gesture";
 import {
-  wireJoin,
   wireMetadataProvenance,
   wirePlace,
   wirePublishMs,
@@ -340,7 +339,12 @@ type AlertRecord = {
 
 type BacktestResult = {
   would_fire: number;
-  stories: Array<{ story_id: string; title: string; source_count: number; score: number }>;
+  stories: Array<{
+    story_id: string;
+    title: string;
+    source_count: number;
+    score: number;
+  }>;
   approx?: boolean;
   took_ms?: number;
   available?: boolean;
@@ -513,7 +517,9 @@ export function App() {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [wireOverflow, setWireOverflow] = createSignal(false);
   const [selectedArticle, setSelectedArticle] = createSignal<string | null>(null);
+  let sheetTouchStartY = 0;
   const [layersOpen, setLayersOpen] = createSignal(false);
+  const [statusOpen, setStatusOpen] = createSignal(false);
   const [searchFocused, setSearchFocused] = createSignal(false);
   const [threadOnly, setThreadOnly] = createSignal(false);
   const [storiesOnly, setStoriesOnly] = createSignal(false);
@@ -543,7 +549,13 @@ export function App() {
     lon: number;
   } | null>(null);
   const [filterPlaceResults, setFilterPlaceResults] = createSignal<
-    Array<{ id: string; name: string; lat: number; lon: number; country: string }>
+    Array<{
+      id: string;
+      name: string;
+      lat: number;
+      lon: number;
+      country: string;
+    }>
   >([]);
   const [alertList, setAlertList] = createSignal<AlertRecord[]>([]);
   const [alertsOpen, setAlertsOpen] = createSignal(false);
@@ -567,12 +579,21 @@ export function App() {
   const [mobileTab, setMobileTab] = createSignal<"wire" | "threads" | "near" | "alerts">("wire");
   const [histogram, setHistogram] = createSignal<HistogramPayload | null>(null);
   const [layerCoastline, setLayerCoastline] = createSignal(true);
-  const [view, setView] = createSignal<{ center: [number, number]; zoom: number }>({
+  const [view, setView] = createSignal<{
+    center: [number, number];
+    zoom: number;
+  }>({
     center: [6, 22],
     zoom: 1.55,
   });
   const [cmdPlaces, setCmdPlaces] = createSignal<
-    Array<{ id: string; name: string; lat: number; lon: number; country: string }>
+    Array<{
+      id: string;
+      name: string;
+      lat: number;
+      lon: number;
+      country: string;
+    }>
   >([]);
   const [nearMe, setNearMe] = createSignal<Array<{ storyId: string; title: string; km: number }>>(
     [],
@@ -611,7 +632,6 @@ export function App() {
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let lastHashHref = "";
   let requestedSelection: string | null = null;
-  let sheetTouchStartY = 0;
   let suppressPanelAutoOpen = false;
   let suppressSearchOpen = false;
   let alertsDialog!: HTMLDivElement;
@@ -647,8 +667,38 @@ export function App() {
   const storyCount = createMemo(() => globe().storyCount);
   const linkCount = createMemo(() => globe().linkCount);
   const topStories = createMemo(() => globe().topStories.slice(0, 6));
+  const selectedItem = createMemo(() => wireRows().find((item) => item.key === selectedArticle()));
+  const activeFilterCount = createMemo(() => {
+    const value = filters();
+    return (
+      value.categories.length +
+      value.sources.length +
+      value.lang.length +
+      value.regions.length +
+      Number(value.minSources > 0) +
+      Number(value.radiusKm > 0) +
+      prompts().length +
+      Number(hideNonMatches()) +
+      Number(storiesOnly()) +
+      Number(threadOnly())
+    );
+  });
   const focusedSource = createMemo(() => {
     const storyId = focus()?.storyId;
+    if (!storyId && selectedItem()) {
+      const row = selectedItem()!.row;
+      return {
+        exact: true,
+        article: {
+          article_id: row.articleId,
+          source_id: row.source,
+          source_name: wireSourceName(row),
+          url: row.url,
+          title: row.title,
+          published_at: Number(row.at),
+        } satisfies StoryArticle,
+      };
+    }
     if (!storyId) return null;
     const articles = storyDetails()?.story.id === storyId ? storyDetails()!.articles : [];
     const key = selectedArticle();
@@ -686,7 +736,9 @@ export function App() {
         {(source) => (
           <>
             <span class="cap">{source().exact ? "Selected article" : "Source choice"}</span>
-            <p class="focused-source-title">{source().article.title}</p>
+            <Show when={!source().exact}>
+              <p class="focused-source-title">{source().article.title}</p>
+            </Show>
             <time
               class="cap"
               title={displayDateTime(source().article.published_at * 1000)}
@@ -890,7 +942,11 @@ export function App() {
     // Every delivered article stays represented as its own row; GDELT bulk
     // rows are no longer collapsed by source/time, so none are hidden behind
     // an expandable "+N more" burst.
-    return visibleWireRows().map((item) => ({ kind: "article", key: item.key, item }));
+    return visibleWireRows().map((item) => ({
+      kind: "article",
+      key: item.key,
+      item,
+    }));
   });
 
   const virtualizer = createVirtualizer({
@@ -898,7 +954,7 @@ export function App() {
       return displayRows().length;
     },
     getScrollElement: () => scrollElement,
-    estimateSize: () => 76,
+    estimateSize: () => 132,
     overscan: 10,
   });
 
@@ -1237,7 +1293,13 @@ export function App() {
     }
     try {
       const payload = await apiJson<{
-        places: Array<{ id: string; name: string; lat: number; lon: number; country: string }>;
+        places: Array<{
+          id: string;
+          name: string;
+          lat: number;
+          lon: number;
+          country: string;
+        }>;
       }>(`/api/places?query=${encodeURIComponent(query)}&limit=8`);
       if (forFilter) setFilterPlaceResults(payload.places ?? []);
       else setCmdPlaces(payload.places ?? []);
@@ -1359,7 +1421,10 @@ export function App() {
       headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
       ...init,
     });
-    const payload = (await response.json()) as T & { error?: string; reason?: string };
+    const payload = (await response.json()) as T & {
+      error?: string;
+      reason?: string;
+    };
     if (!response.ok) {
       throw new Error(payload.error || payload.reason || `HTTP ${response.status}`);
     }
@@ -1401,7 +1466,10 @@ export function App() {
       const payload = await apiJson<{ hits: AlertHitRecord[] }>(
         `/api/alerts/hits?alert_id=${encodeURIComponent(alertId)}`,
       );
-      setAlertHits((previous) => ({ ...previous, [alertId]: payload.hits ?? [] }));
+      setAlertHits((previous) => ({
+        ...previous,
+        [alertId]: payload.hits ?? [],
+      }));
     } catch {
       setAlertHits((previous) => ({ ...previous, [alertId]: [] }));
     }
@@ -1411,7 +1479,11 @@ export function App() {
     try {
       await apiJson("/api/report-wrong-link", {
         method: "POST",
-        body: JSON.stringify({ a: link.aId, b: link.bId, reason: "wrong relation" }),
+        body: JSON.stringify({
+          a: link.aId,
+          b: link.bId,
+          reason: "wrong relation",
+        }),
       });
       setLinkReported(true);
     } catch {
@@ -1528,12 +1600,18 @@ export function App() {
     setPushState({ loading: true, available: null });
     try {
       if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
-        setPushState({ loading: false, available: false, reason: "Push is not supported here" });
+        setPushState({
+          loading: false,
+          available: false,
+          reason: "Push is not supported here",
+        });
         return;
       }
-      const key = await apiJson<{ available: boolean; public_key?: string; reason?: string }>(
-        "/api/push/key",
-      );
+      const key = await apiJson<{
+        available: boolean;
+        public_key?: string;
+        reason?: string;
+      }>("/api/push/key");
       if (!key.available || !key.public_key) {
         setPushState({
           loading: false,
@@ -1741,7 +1819,11 @@ export function App() {
         get rows() {
           return articleRows()
             .slice(0, 200)
-            .map((row) => ({ key: row.key, storyId: row.storyId, displayIndex: row.displayIndex }));
+            .map((row) => ({
+              key: row.key,
+              storyId: row.storyId,
+              displayIndex: row.displayIndex,
+            }));
         },
       };
     }
@@ -1781,7 +1863,10 @@ export function App() {
             syncHash(details.storyId);
             // Explicit focus actions open the mid-width drawer; ↑/↓ walks
             // (moveSelection) suppress this so a closed drawer stays closed.
-            if (!suppressPanelAutoOpen) setSidePanelOpen(true);
+            if (!suppressPanelAutoOpen) {
+              if (window.matchMedia("(max-width: 780px)").matches) setWireOpen(true);
+              setSidePanelOpen(true);
+            }
           } else {
             requestedSelection = null;
             setSelectedArticle(null);
@@ -1829,7 +1914,10 @@ export function App() {
       // Seed filters/prompts before start so the first socket greeting
       // carries them ahead of Hello and the resume snapshot is projected
       // with the app's real prompt set.
-      worker.postMessage({ type: "filters", filters: workerFilters(filters()) });
+      worker.postMessage({
+        type: "filters",
+        filters: workerFilters(filters()),
+      });
       worker.postMessage({ type: "prompts", prompts: prompts() });
       worker.postMessage({
         type: "start",
@@ -1893,6 +1981,11 @@ export function App() {
           setSelectedLink(null);
           return;
         }
+        if (statusOpen()) {
+          event.preventDefault();
+          setStatusOpen(false);
+          return;
+        }
         if (filterPanelOpen()) {
           event.preventDefault();
           setFilterPanelOpen(false);
@@ -1908,9 +2001,15 @@ export function App() {
           setSearchOpen(false);
           return;
         }
+        if (sidePanelOpen()) {
+          event.preventDefault();
+          clearFocus();
+          return;
+        }
       }
       // Typing, dialogs and open panels own the keyboard: q/Esc/arrows must
       // not change globe focus or walk the wire behind them.
+      if (event.target instanceof HTMLElement && event.target.closest("#story-panel")) return;
       if (shouldIgnoreGlobeKeys(event, document)) return;
       if (event.key === "Escape") {
         setSearchOpen(false);
@@ -1948,7 +2047,11 @@ export function App() {
     });
   });
 
-  const articleRows = (): Array<{ key: string; storyId: string; displayIndex: number }> =>
+  const articleRows = (): Array<{
+    key: string;
+    storyId: string;
+    displayIndex: number;
+  }> =>
     displayRows().flatMap((row, displayIndex) =>
       row.kind === "article" ? [{ key: row.key, storyId: row.item.row.storyId, displayIndex }] : [],
     );
@@ -1966,7 +2069,10 @@ export function App() {
   createEffect(() => {
     const details = focus();
     if (!details) return;
-    const rows = wireRows().map((item) => ({ key: item.key, storyId: item.row.storyId }));
+    const rows = wireRows().map((item) => ({
+      key: item.key,
+      storyId: item.row.storyId,
+    }));
     const current = selectedArticle();
     if (current && rows.some((row) => row.key === current)) return;
     const key = selectionKeyForStory(rows, details.storyId);
@@ -2008,12 +2114,25 @@ export function App() {
   };
 
   const selectArticle = (item: WireItem): void => {
+    if (!item.row.storyId || focus()?.storyId !== item.row.storyId) clearFocus();
+    setSidePanelOpen(true);
     requestedSelection = item.key;
     setSelectedArticle(item.key);
     focusStory(item.row.storyId);
   };
 
   const clearFocus = (): void => {
+    const key = selectedArticle();
+    const restore =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest("#story-panel");
+    if (restore && key)
+      queueMicrotask(() => {
+        const row = [...document.querySelectorAll<HTMLElement>("[data-wire-key]")].find(
+          (node) => node.dataset.wireKey === key,
+        );
+        row?.querySelector<HTMLButtonElement>(".wr-select")?.focus({ preventScroll: true });
+      });
     liveGlobe?.clearFocus();
     setFocus(null);
     setSelectedArticle(null);
@@ -2124,6 +2243,32 @@ export function App() {
     }
   });
 
+  createEffect(() => {
+    if (sidePanelOpen())
+      queueMicrotask(() => document.getElementById("story-panel")?.focus({ preventScroll: true }));
+  });
+
+  // Disclosures own focus while open and return it to their opener on close.
+  for (const [isOpen, id] of [
+    [filterPanelOpen, "news-filters"],
+    [statusOpen, "live-status"],
+    [layersOpen, "map-layers"],
+  ] as const) {
+    createEffect(() => {
+      if (!isOpen()) return;
+      const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      queueMicrotask(() =>
+        document
+          .getElementById(id)
+          ?.querySelector<HTMLButtonElement>("button")
+          ?.focus({ preventScroll: true }),
+      );
+      onCleanup(() => {
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
+      });
+    });
+  }
+
   const dialogFocusables = (): HTMLElement[] => {
     if (!alertsDialog) return [];
     const selector =
@@ -2156,18 +2301,29 @@ export function App() {
   };
 
   return (
-    <div class={`app3 ${sidePanelOpen() ? "drawer-open" : ""} ${wireOpen() ? "wire-open" : ""}`}>
+    <div
+      class={`app3 ${sidePanelOpen() ? "drawer-open" : ""} ${wireOpen() ? "wire-open" : ""}`}
+      style={{ "--feed-chrome": paused() ? "156px" : "110px" }}
+    >
       <header class="topbar">
         <div class="brand">
           <span class="mark" />
           <span class="word">DOR</span>
         </div>
-        <span
+        <button
           class={`live ${connection() === "online" ? "" : "muted-live"} ${connection()}`}
-          title={`Gateway ${connection()}`}
+          aria-expanded={statusOpen()}
+          aria-controls="live-status"
+          aria-label={`Status: ${liveLabel()}${health().ok === false ? ", sources degraded" : ""}`}
+          onClick={() => {
+            setStatusOpen(!statusOpen());
+            setFilterPanelOpen(false);
+            setLayersOpen(false);
+          }}
         >
           {liveLabel()}
-        </span>
+          {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span>
+        </button>
         <label class={`search ${searchFocused() ? "focused" : ""}`}>
           <span aria-hidden="true">⌕</span>
           <input
@@ -2311,46 +2467,21 @@ export function App() {
             </Show>
           </div>
         </Show>
-        <div class="chips" role="group" aria-label="Categories">
+        <div class="right">
           <button
             class="chip"
-            aria-pressed={filters().categories.length === 0}
-            onClick={() => updateFilters({ categories: [] })}
+            aria-expanded={filterPanelOpen()}
+            aria-controls="news-filters"
+            onClick={() => {
+              setFilterPanelOpen(!filterPanelOpen());
+              setStatusOpen(false);
+              setLayersOpen(false);
+            }}
           >
-            All
+            Filters{activeFilterCount() > 0 ? ` (${activeFilterCount()})` : ""}
           </button>
-          <For each={CATEGORIES}>
-            {(category) => (
-              <button
-                class="chip"
-                style={`--c:${category.color}`}
-                aria-pressed={filters().categories.includes(category.category)}
-                onClick={() => {
-                  const active = filters().categories;
-                  updateFilters({
-                    categories: active.includes(category.category)
-                      ? active.filter((item) => item !== category.category)
-                      : [...active, category.category],
-                  });
-                }}
-              >
-                <span class="sw" />
-                {category.label}
-              </button>
-            )}
-          </For>
-        </div>
-        <div class="right">
-          <Show when={connection() !== "online" && reconnectIn() !== null}>
-            <span class="reconnect" title={health().detail}>
-              retry {Math.ceil(reconnectIn()! / 1000)}s
-            </span>
-          </Show>
-          <span class={`health ${healthClass(health())}`} title={health().detail}>
-            {healthLabel(health())}
-            <b title="Time since the last actually received article">{arrivalAgeLabel()}</b>
-          </span>
           <span
+            class="local-clock"
             tabindex="0"
             title={displayDateTime(now())}
             aria-label={`Local time: ${displayDateTime(now())}`}
@@ -2371,254 +2502,176 @@ export function App() {
               <span class="badge">{alertToasts().length}</span>
             </Show>
           </button>
-          <a class="ops-link mono" href="/ops" target="_blank" rel="noopener noreferrer">
-            OPS
-          </a>
         </div>
       </header>
 
-      <aside id="live-wire" class={`wire mobile-tab-${mobileTab()}`} aria-label="Live wire">
-        <div class="mobile-tabs" role="tablist" aria-label="Mobile sections">
-          <For each={["wire", "threads", "near", "alerts"] as const}>
-            {(tab) => (
-              <button
-                role="tab"
-                aria-selected={mobileTab() === tab}
-                onClick={() => {
-                  setMobileTab(tab);
-                  if (tab === "alerts") void loadAlerts();
-                }}
-              >
-                {tab === "wire"
-                  ? "Wire"
-                  : tab === "threads"
-                    ? "Threads"
-                    : tab === "near"
-                      ? "Near me"
-                      : "Alerts"}
-              </button>
-            )}
-          </For>
-        </div>
-        <div class="wire-head">
-          <div class="r1">
-            <h2>Live wire</h2>
-            <button class="text-btn" aria-label="Hide live wire" onClick={() => setWireOpen(false)}>
-              ×
-            </button>
+      <Show when={filterPanelOpen()}>
+        <section
+          id="news-filters"
+          class="filter-drawer glass"
+          role="region"
+          aria-label="News filters"
+        >
+          <div class="disclosure-head">
+            <h2>
+              Filters
+              {activeFilterCount() > 0 ? ` (${activeFilterCount()})` : ""}
+            </h2>
             <button
-              class="text-btn pause-btn"
-              aria-pressed={pausedByUser()}
-              title={
-                pausedByUser()
-                  ? "Resume inserting new articles at the top"
-                  : "Pause inserting new articles (ingestion continues)"
-              }
-              onClick={togglePause}
+              class="text-btn"
+              aria-label="Close filters"
+              onClick={() => setFilterPanelOpen(false)}
             >
-              {pausedByUser() ? "Resume" : "Pause"}
-            </button>
-            <span class="rate" title="Articles in the last minute">
-              <i>
-                <For each={rateBars()}>{(height) => <b style={`height:${height}%`} />}</For>
-              </i>
-              {rate() > 0 ? `${rate()} / min` : "— / min"}
-            </span>
-            <div class="seg" role="group" aria-label="Stream granularity">
-              <button aria-pressed={!storiesOnly()} onClick={() => setStoriesOnly(false)}>
-                Every article
-              </button>
-              <button
-                aria-pressed={storiesOnly()}
-                disabled={storyCount() === 0}
-                title={storyCount() === 0 ? "Waiting for the first story" : "One row per story"}
-                onClick={() => setStoriesOnly(true)}
-              >
-                Stories only
-              </button>
-            </div>
-            <button
-              class="ibtn filter-btn"
-              aria-pressed={filterPanelOpen()}
-              aria-label="Filters"
-              title="Filters"
-              onClick={() => setFilterPanelOpen((open) => !open)}
-            >
-              ⚙
+              Close ×
             </button>
           </div>
-          <Show when={filterPanelOpen()}>
-            <div class="filter-drawer glass">
-              <div class="filter-row">
-                <span class="cap">Category</span>
-                <span>
-                  {filters().categories.length === 0
-                    ? "All"
-                    : `${filters().categories.length} active`}
-                </span>
-              </div>
-              <label class="filter-field">
-                <span>Sources</span>
-                <input
-                  value={filters().sources.join(", ")}
-                  placeholder="Economic Times, BBC News"
-                  onInput={(event) =>
-                    updateFilters({
-                      sources: event.currentTarget.value
-                        .split(",")
-                        .map((source) => source.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                />
-              </label>
-              <label class="filter-field">
-                <span>Region / place text</span>
-                <input
-                  value={filters().regions.join(", ")}
-                  placeholder="Europe, Indonesia"
-                  onInput={(event) =>
-                    updateFilters({
-                      regions: event.currentTarget.value
-                        .split(",")
-                        .map((region) => region.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                />
-              </label>
-              <div class="filter-grid">
-                <label class="filter-field">
-                  <span>Min sources</span>
-                  <input
-                    type="number"
-                    min="0"
-                    value={filters().minSources}
-                    onInput={(event) =>
-                      updateFilters({ minSources: Number(event.currentTarget.value) || 0 })
-                    }
-                  />
-                </label>
-                <label class="filter-field">
-                  <span>Language</span>
-                  <input
-                    value={filters().lang.join(", ")}
-                    placeholder="en"
-                    onInput={(event) =>
-                      updateFilters({
-                        lang: event.currentTarget.value
-                          .split(",")
-                          .map((lang) => lang.trim())
-                          .filter(Boolean),
-                      })
-                    }
-                  />
-                </label>
-              </div>
-              <label class="filter-field">
-                <span>Within radius of</span>
-                <input
-                  value={filterPlaceQuery()}
-                  placeholder="Search a city or country"
-                  onInput={(event) => {
-                    setFilterPlaceQuery(event.currentTarget.value);
-                    void searchPlaces(event.currentTarget.value, true);
-                  }}
-                />
-              </label>
-              <Show when={filterPlaceResults().length > 0}>
-                <div class="filter-place-results">
-                  <For each={filterPlaceResults().slice(0, 5)}>
-                    {(place) => (
-                      <button onClick={() => selectFilterPlace(place)}>
-                        {place.name} <span>{place.country}</span>
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <div class="filter-grid">
-                <label class="filter-field">
-                  <span>Radius km</span>
-                  <input
-                    type="number"
-                    min="0"
-                    value={filters().radiusKm}
-                    onInput={(event) => {
-                      const radiusKm = Number(event.currentTarget.value) || 0;
-                      const place = filterPlace();
-                      updateFilters({
-                        radiusKm,
-                        ...(place ? { lat: place.lat, lon: place.lon } : {}),
-                      });
-                    }}
-                  />
-                </label>
-                <label class="filter-toggle">
-                  <input
-                    type="checkbox"
-                    checked={hideNonMatches()}
-                    onChange={(event) => setHideNonMatches(event.currentTarget.checked)}
-                  />
-                  Hide prompt non-matches
-                </label>
-              </div>
-              <div class="filter-actions">
-                <span class="cap">
-                  {filterPlace()
-                    ? `${filterPlace()!.name} · ${filters().radiusKm} km`
-                    : "No radius centre"}
-                </span>
+          <div class="filter-row">
+            <span class="cap">Category</span>
+            <span>
+              {filters().categories.length === 0 ? "All" : `${filters().categories.length} active`}
+            </span>
+          </div>
+          <div class="chips" role="group" aria-label="Categories">
+            <button
+              class="chip"
+              aria-pressed={filters().categories.length === 0}
+              onClick={() => updateFilters({ categories: [] })}
+            >
+              All
+            </button>
+            <For each={CATEGORIES}>
+              {(category) => (
                 <button
-                  class="text-btn"
+                  class="chip"
+                  style={`--c:${category.color}`}
+                  aria-pressed={filters().categories.includes(category.category)}
                   onClick={() => {
-                    setFilters({ ...EMPTY_FILTERS });
-                    setFilterPlace(null);
-                    setFilterPlaceQuery("");
-                    setFilterPlaceResults([]);
-                    updateFilters({ ...EMPTY_FILTERS });
+                    const active = filters().categories;
+                    updateFilters({
+                      categories: active.includes(category.category)
+                        ? active.filter((item) => item !== category.category)
+                        : [...active, category.category],
+                    });
                   }}
                 >
-                  Clear filters
+                  <span class="sw" />
+                  {category.label}
                 </button>
-              </div>
+              )}
+            </For>
+          </div>
+          <label class="filter-field">
+            <span>Sources</span>
+            <input
+              value={filters().sources.join(", ")}
+              placeholder="Economic Times, BBC News"
+              onInput={(event) =>
+                updateFilters({
+                  sources: event.currentTarget.value
+                    .split(",")
+                    .map((source) => source.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
+          </label>
+          <label class="filter-field">
+            <span>Region / place text</span>
+            <input
+              value={filters().regions.join(", ")}
+              placeholder="Europe, Indonesia"
+              onInput={(event) =>
+                updateFilters({
+                  regions: event.currentTarget.value
+                    .split(",")
+                    .map((region) => region.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
+          </label>
+          <div class="filter-grid">
+            <label class="filter-field">
+              <span>Min sources</span>
+              <input
+                type="number"
+                min="0"
+                value={filters().minSources}
+                onInput={(event) =>
+                  updateFilters({
+                    minSources: Number(event.currentTarget.value) || 0,
+                  })
+                }
+              />
+            </label>
+            <label class="filter-field">
+              <span>Language</span>
+              <input
+                value={filters().lang.join(", ")}
+                placeholder="en"
+                onInput={(event) =>
+                  updateFilters({
+                    lang: event.currentTarget.value
+                      .split(",")
+                      .map((lang) => lang.trim())
+                      .filter(Boolean),
+                  })
+                }
+              />
+            </label>
+          </div>
+          <label class="filter-field">
+            <span>Within radius of</span>
+            <input
+              value={filterPlaceQuery()}
+              placeholder="Search a city or country"
+              onInput={(event) => {
+                setFilterPlaceQuery(event.currentTarget.value);
+                void searchPlaces(event.currentTarget.value, true);
+              }}
+            />
+          </label>
+          <Show when={filterPlaceResults().length > 0}>
+            <div class="filter-place-results">
+              <For each={filterPlaceResults().slice(0, 5)}>
+                {(place) => (
+                  <button onClick={() => selectFilterPlace(place)}>
+                    {place.name} <span>{place.country}</span>
+                  </button>
+                )}
+              </For>
             </div>
           </Show>
-          <Show when={focus()}>
-            <div class="pfs">
-              <span class="pf on">
-                <span class="k">THREAD</span>
-                {focus()!.story.title.length > 34
-                  ? `${focus()!.story.title.slice(0, 34)}…`
-                  : focus()!.story.title}
-                <button class="x" title="Clear focus" aria-label="Clear focus" onClick={clearFocus}>
-                  ×
-                </button>
-              </span>
-              <button
-                class={`pf ${threadOnly() ? "on" : ""}`}
-                aria-pressed={threadOnly()}
-                onClick={() => {
-                  setThreadOnly((value) => !value);
-                  syncHash();
+          <div class="filter-grid">
+            <label class="filter-field">
+              <span>Radius km</span>
+              <input
+                type="number"
+                min="0"
+                value={filters().radiusKm}
+                onInput={(event) => {
+                  const radiusKm = Number(event.currentTarget.value) || 0;
+                  const place = filterPlace();
+                  updateFilters({
+                    radiusKm,
+                    ...(place ? { lat: place.lat, lon: place.lon } : {}),
+                  });
                 }}
-              >
-                <span class="k">SHOW</span>
-                {threadOnly() ? "Only this thread" : "All articles"}
-              </button>
-              <button
-                class={`pf ${globe().secondDegree ? "on" : ""}`}
-                aria-pressed={globe().secondDegree}
-                onClick={() => {
-                  liveGlobe?.setSecondDegree(!globe().secondDegree);
-                  syncHash();
-                }}
-              >
-                <span class="k">2ND°</span>
-                {globe().secondDegree ? "on" : "off"}
-              </button>
-            </div>
-          </Show>
+              />
+            </label>
+            <label class="filter-toggle">
+              <input
+                type="checkbox"
+                checked={hideNonMatches()}
+                onChange={(event) => setHideNonMatches(event.currentTarget.checked)}
+              />
+              Hide prompt non-matches
+            </label>
+          </div>
+          <p class="scope-note">
+            Source and language filters apply to the latest list only. Globe stories do not carry
+            source or language membership.
+          </p>
           <label class="prompt">
             <span class="spark" aria-hidden="true">
               ✦
@@ -2665,6 +2718,195 @@ export function App() {
               </button>
             </div>
           </Show>
+          <Show when={focus()}>
+            <div class="pfs">
+              <span class="pf on">
+                <span class="k">THREAD</span>
+                {focus()!.story.title.length > 34
+                  ? `${focus()!.story.title.slice(0, 34)}…`
+                  : focus()!.story.title}
+                <button class="x" title="Clear focus" aria-label="Clear focus" onClick={clearFocus}>
+                  ×
+                </button>
+              </span>
+              <button
+                class={`pf ${threadOnly() ? "on" : ""}`}
+                aria-pressed={threadOnly()}
+                onClick={() => {
+                  setThreadOnly((value) => !value);
+                  syncHash();
+                }}
+              >
+                <span class="k">SHOW</span>
+                {threadOnly() ? "Only this thread" : "All articles"}
+              </button>
+              <button
+                class={`pf ${globe().secondDegree ? "on" : ""}`}
+                aria-pressed={globe().secondDegree}
+                onClick={() => {
+                  liveGlobe?.setSecondDegree(!globe().secondDegree);
+                  syncHash();
+                }}
+              >
+                <span class="k">2ND°</span>
+                {globe().secondDegree ? "on" : "off"}
+              </button>
+            </div>
+          </Show>
+          <div class="seg" role="group" aria-label="Stream granularity">
+            <button aria-pressed={!storiesOnly()} onClick={() => setStoriesOnly(false)}>
+              Every article
+            </button>
+            <button
+              aria-pressed={storiesOnly()}
+              disabled={storyCount() === 0}
+              onClick={() => setStoriesOnly(true)}
+            >
+              Stories only
+            </button>
+          </div>
+          <div class="filter-actions">
+            <span class="cap">
+              {filterPlace()
+                ? `${filterPlace()!.name} · ${filters().radiusKm} km`
+                : "No radius centre"}
+            </span>
+            <button
+              class="text-btn"
+              onClick={() => {
+                updatePrompts([]);
+                setPromptInput("");
+                setHideNonMatches(false);
+                setStoriesOnly(false);
+                setThreadOnly(false);
+                setFilterPlace(null);
+                setFilterPlaceQuery("");
+                setFilterPlaceResults([]);
+                updateFilters({ ...EMPTY_FILTERS });
+                syncHash();
+              }}
+            >
+              Reset all filters
+            </button>
+          </div>
+        </section>
+      </Show>
+      <Show when={statusOpen()}>
+        <section
+          id="live-status"
+          class="status-drawer glass"
+          role="dialog"
+          aria-modal="false"
+          aria-label="Live status"
+        >
+          <div class="disclosure-head">
+            <h2>Status · {liveLabel()}</h2>
+            <button class="text-btn" aria-label="Close status" onClick={() => setStatusOpen(false)}>
+              Close ×
+            </button>
+          </div>
+          <p>
+            {connection() === "online" && wireRows().length > 0
+              ? "Connected to the live stream. New articles appear as configured sources publish."
+              : connectionStatus().body}
+          </p>
+          <p class="scope-note">
+            Local {clock().zone} · {clock().text}
+          </p>
+          <p class="scope-note">
+            {arrivalAgeLabel()}. Connectivity does not mean every source publishes continuously.
+          </p>
+          <span class={`health ${healthClass(health())}`}>{healthLabel(health())}</span>
+          <p class="scope-note">{health().detail || "Source health is not available yet."}</p>
+          <Show when={connection() !== "online" && reconnectIn() !== null}>
+            <p class="scope-note">Retry in {Math.ceil(reconnectIn()! / 1000)}s</p>
+          </Show>
+          <details>
+            <summary>Advanced diagnostics</summary>
+            <p class="scope-note">
+              Sequence {lastSeq()} · {connection()} · {storyCount().toLocaleString()} stories ·{" "}
+              {linkCount().toLocaleString()} links
+            </p>
+            <span class="rate">
+              <i>
+                <For each={rateBars()}>{(height) => <b style={`height:${height}%`} />}</For>
+              </i>
+              {rate()} articles / min
+            </span>
+            <div class="ln2">
+              Perf overlay
+              <button
+                class={`sw2 ${perfOverlay() ? "" : "off"}`}
+                aria-pressed={perfOverlay()}
+                aria-label="Toggle perf overlay"
+                onClick={() => setPerfOverlay((value) => !value)}
+              >
+                <span class="kbd">⇧P</span>
+              </button>
+            </div>
+            <a class="ops-link mono" href="/ops" target="_blank" rel="noopener noreferrer">
+              OPS
+            </a>{" "}
+          </details>
+        </section>
+      </Show>
+
+      <aside id="live-wire" class={`wire mobile-tab-${mobileTab()}`} aria-label="Live wire">
+        <div class="mobile-tabs" role="tablist" aria-label="News sections">
+          <For each={["wire", "threads", "near", "alerts"] as const}>
+            {(tab) => (
+              <button
+                role="tab"
+                aria-selected={mobileTab() === tab}
+                onClick={() => {
+                  setMobileTab(tab);
+                  if (tab === "alerts") void loadAlerts();
+                }}
+              >
+                {tab === "wire"
+                  ? "Latest"
+                  : tab === "threads"
+                    ? "Threads"
+                    : tab === "near"
+                      ? "Near me"
+                      : "Alerts"}
+              </button>
+            )}
+          </For>
+        </div>
+        <div class="wire-head">
+          <div class="r1">
+            <h2>Latest news</h2>
+
+            <button
+              class="text-btn pause-btn"
+              aria-pressed={pausedByUser()}
+              title={
+                pausedByUser()
+                  ? "Resume inserting new articles at the top"
+                  : "Pause inserting new articles (ingestion continues)"
+              }
+              onClick={togglePause}
+            >
+              {pausedByUser() ? "Resume" : "Pause"}
+            </button>
+          </div>
+          <p class="feed-state">
+            {paused() ? "List held · globe keeps updating" : connectionStatus().title} ·{" "}
+            {arrivalAgeLabel()}
+          </p>
+          <Show when={paused()}>
+            <button class="paused-pill" onClick={backToLatest}>
+              <span>
+                {wireOverflow()
+                  ? "1000+ new articles"
+                  : pendingNew() > 0
+                    ? `${pendingNew()} new article${pendingNew() === 1 ? "" : "s"}`
+                    : "List held"}
+              </span>
+              <b>Back to latest</b>
+            </button>
+          </Show>
         </div>
 
         <div
@@ -2685,14 +2927,23 @@ export function App() {
             fallback={
               <div class="wire-empty">
                 <span class="cap">{connectionStatus().title}</span>
-                <p>{connectionStatus().body}</p>
-                <span class="wire-empty-meta mono">
-                  seq {lastSeq()} · {connection()}
-                </span>
+                <p>
+                  {connection() === "online" && wireRows().length > 0
+                    ? "Connected to the live stream. New articles appear as configured sources publish."
+                    : connectionStatus().body}
+                </p>
+                <p class="scope-note">
+                  Local {clock().zone} · {clock().text}
+                </p>
               </div>
             }
           >
-            <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                position: "relative",
+              }}
+            >
               <For each={virtualizer.getVirtualItems()}>
                 {(virtualRow) => {
                   const display = () => displayRows()[virtualRow.index];
@@ -2747,7 +2998,6 @@ export function App() {
                         const location = wireLocation(row) ?? story?.location;
                         const place = wirePlace(row, story?.place);
                         const provenance = wireMetadataProvenance(row);
-                        const join = wireJoin(row, story);
                         const isNew = freshKeys().has(item.item.key);
                         const tooltip = [
                           row.title,
@@ -2767,32 +3017,28 @@ export function App() {
                             data-wire-key={item.item.key}
                           >
                             <button class="wr-select" onClick={() => selectArticle(item.item)}>
-                              <time
-                                title={displayDateTime(wirePublishMs(row, item.item.receivedAt))}
-                                aria-label={`Published ${displayDateTime(wirePublishMs(row, item.item.receivedAt))}`}
-                              >
-                                {displayWireTime(row, item.item.receivedAt)}
-                              </time>
-                              <span class="dot" />
-                              <span class="h">
-                                <span class="hl">
-                                  <span class="ws-line">
-                                    <span class="ws">{wireSourceName(row)}</span>
-                                    <Show when={isNew}>
-                                      <span class="new-badge" aria-hidden="true">
-                                        New
-                                      </span>
-                                    </Show>
-                                    <Show when={provenance.approx}>
-                                      <span class="approx" aria-hidden="true">
-                                        ≈ approx
-                                      </span>
-                                    </Show>
+                              <span class="headline-line">
+                                <Show when={isNew}>
+                                  <span class="new-badge">New</span>
+                                </Show>
+                                <span class="title">{row.title || "Untitled article"}</span>
+                              </span>
+                              <span class="article-meta">
+                                <span class="ws">{wireSourceName(row)}</span>
+                                <span aria-hidden="true"> · </span>
+                                <span>{place.text}</span>
+                                <span aria-hidden="true"> · </span>
+                                <time
+                                  title={displayDateTime(wirePublishMs(row, item.item.receivedAt))}
+                                  aria-label={`Published ${displayDateTime(wirePublishMs(row, item.item.receivedAt))}`}
+                                >
+                                  {displayWireTime(row, item.item.receivedAt)}
+                                </time>
+                                <Show when={provenance.approx}>
+                                  <span class="approx" title={provenance.title}>
+                                    {" "}
+                                    · ≈ approx
                                   </span>
-                                  <span class="title">{row.title || "Untitled article"}</span>
-                                </span>
-                                <Show when={join}>
-                                  <span class="join">{join}</span>
                                 </Show>
                               </span>
                             </button>
@@ -2803,33 +3049,23 @@ export function App() {
                                 title={row.title}
                               />
                             </div>
-                            <span
-                              class={`pl ${place.global ? "global" : ""}`}
-                              data-place={place.global ? "global" : place.text}
-                            >
-                              <span class="pl-name">{place.text}</span>
-                              <Show when={prompts().length > 0 && activeScore(row) > 0}>
-                                <span
-                                  class="match-score"
-                                  title={isApproxMatch(row) ? "Approximate match" : "Prompt match"}
-                                >
-                                  {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
-                                </span>
-                              </Show>
-                              <Show when={location}>
-                                <button
-                                  class="wr-globe"
-                                  disabled={!globe().ready}
-                                  onClick={() => {
-                                    if (location)
-                                      liveGlobe?.setView([location.lng, location.lat], 5);
-                                  }}
-                                  title={`Show location of ${row.title || "article"} on globe`}
-                                >
-                                  Show on globe
-                                </button>
-                              </Show>
-                            </span>
+                            <Show when={location}>
+                              <button
+                                class="wr-globe"
+                                disabled={!globe().ready}
+                                onClick={() => {
+                                  if (location) liveGlobe?.setView([location.lng, location.lat], 5);
+                                }}
+                                title={`Show location of ${row.title || "article"} on globe`}
+                              >
+                                Show on globe
+                              </button>
+                            </Show>
+                            <Show when={prompts().length > 0 && activeScore(row) > 0}>
+                              <span class="match-score">
+                                {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
+                              </span>
+                            </Show>
                           </div>
                         );
                       })()}
@@ -2839,20 +3075,6 @@ export function App() {
               </For>
             </div>
           </Show>
-          <Show when={paused() && pendingNew() > 0}>
-            <button class="paused-pill" onClick={backToLatest}>
-              <span>
-                {wireOverflow()
-                  ? "1000+ new articles"
-                  : `${pendingNew()} new article${pendingNew() === 1 ? "" : "s"}`}
-              </span>
-              <b>Back to latest</b>
-            </button>
-          </Show>
-        </div>
-        <div class="wfoot">
-          <span class="cap desktop-only">Scroll holds your place · ↑ ↓ to select</span>
-          <span class="cap">{lastSeq() > 0 ? `seq ${lastSeq()}` : "newest first"}</span>
         </div>
         <Show when={mobileTab() !== "wire"}>
           <div class="mobile-panel">
@@ -2921,28 +3143,6 @@ export function App() {
           aria-label="Live globe of located stories"
         />
         <div class="hud-corners" />
-        <div class="zoom-rail glass">
-          <For
-            each={
-              [
-                ["GLOBE", 1.55],
-                ["REGION", 6],
-                ["CITY", 11],
-                ["STREET", 15],
-              ] as const
-            }
-          >
-            {([label, zoom]) => (
-              <button
-                aria-current={zoomBand().label === label}
-                onClick={() => liveGlobe?.flyToBand(label, zoom)}
-              >
-                {label}
-              </button>
-            )}
-          </For>
-          <span class="cap">{view().zoom.toFixed(1)}</span>
-        </div>
         <Show when={zoomBand().label !== "GLOBE"}>
           <div class="stage-crumbs cap">
             {focus()
@@ -2951,18 +3151,12 @@ export function App() {
           </div>
         </Show>
         <div class="tl">
-          <span class="cap">{focus() ? "FOCUSED THREAD" : "AMBIENT · NO SELECTION"}</span>
           <Show when={focus()}>
             <button class="back" onClick={clearFocus}>
               ← GLOBAL VIEW <span class="desktop-only">(Esc)</span>
             </button>
           </Show>
-          <span class="big">{focus() ? focus()!.story.title : "Global · live"}</span>
-          <Show when={focus()}>
-            <span class="back">
-              {focus()!.hud.story.sources} sources · {focus()!.hud.links.length} direct links
-            </span>
-          </Show>
+          <span class="big">{focus() ? "Selected story" : "What’s happening now"}</span>
           <Show when={globe().match.active && globe().match.matched === 0}>
             <div class="no-matches glass mono">No stories match this filter · globe dimmed</div>
           </Show>
@@ -2992,41 +3186,66 @@ export function App() {
           >
             Wire
           </button>
+          <Show when={focus() && !sidePanelOpen()}>
+            <button class="chip" onClick={() => setSidePanelOpen(true)}>
+              Story details
+            </button>
+          </Show>
           <button
-            class="ibtn"
-            aria-pressed={globe().secondDegree}
-            aria-label="Second-degree links"
-            title="Second-degree links"
+            class="chip"
+            aria-expanded={layersOpen()}
+            aria-controls="map-layers"
+            aria-label="Layers and history"
+            title="Layers and history"
             onClick={() => {
-              liveGlobe?.setSecondDegree(!globe().secondDegree);
-              syncHash();
+              setLayersOpen(!layersOpen());
+              setStatusOpen(false);
+              setFilterPanelOpen(false);
             }}
           >
-            ⋯
-          </button>
-          <button
-            class="ibtn panel-toggle"
-            aria-label="Story panel"
-            aria-expanded={sidePanelOpen()}
-            aria-controls="story-panel"
-            title="Story panel"
-            onClick={() => setSidePanelOpen((open) => !open)}
-          >
-            ▤
-          </button>
-          <button
-            class="ibtn"
-            aria-pressed={layersOpen()}
-            aria-label="Layers"
-            title="Layers"
-            onClick={() => setLayersOpen((open) => !open)}
-          >
-            ≡
+            Layers &amp; history
           </button>
         </div>
         <Show when={layersOpen()}>
-          <div class="layers glass">
-            <span class="cap">Layers</span>
+          <section
+            id="map-layers"
+            class="layers glass"
+            role="region"
+            aria-label="Layers and history"
+          >
+            <div class="disclosure-head">
+              <h2>Layers &amp; history</h2>
+              <button
+                class="text-btn"
+                aria-label="Close layers and history"
+                onClick={() => setLayersOpen(false)}
+              >
+                Close ×
+              </button>
+            </div>
+            <div class="zoom-rail">
+              <For
+                each={
+                  [
+                    ["GLOBE", 1.55],
+                    ["REGION", 6],
+                    ["CITY", 11],
+                    ["STREET", 15],
+                  ] as const
+                }
+              >
+                {([label, zoom]) => (
+                  <button
+                    aria-current={zoomBand().label === label}
+                    onClick={() => liveGlobe?.flyToBand(label, zoom)}
+                  >
+                    {label}
+                  </button>
+                )}
+              </For>
+              <span class="cap">{view().zoom.toFixed(1)}</span>
+            </div>
+
             <div class="ln2">
               Relation lines
               <button
@@ -3123,18 +3342,127 @@ export function App() {
                 }}
               />
             </div>
-            <div class="ln2">
-              Perf overlay
-              <button
-                class={`sw2 ${perfOverlay() ? "" : "off"}`}
-                aria-pressed={perfOverlay()}
-                aria-label="Toggle perf overlay"
-                onClick={() => setPerfOverlay((value) => !value)}
-              >
-                <span class="kbd">⇧P</span>
-              </button>
+            <div class="map-key">
+              <div class="legend">
+                <div class="row">
+                  <span class="ln" style="--c:#ffc25c" />
+                  Causal
+                </div>
+                <div class="row">
+                  <span class="ln" style="--c:#ff6fd8" />
+                  Reaction
+                </div>
+                <div class="row">
+                  <span class="ln dash" style="--c:#5ef2ff" />
+                  Thematic
+                </div>
+              </div>
+              <div class="strength-key">
+                <span>
+                  <i style="border-top-width:1px;opacity:.5" />
+                  loose
+                </span>
+                <span>
+                  <i style="border-top-width:2px;opacity:.8" />
+                  related
+                </span>
+                <span>
+                  <i style="border-top-width:3px" />
+                  strong
+                </span>
+              </div>
+              <Show when={globe().scale}>
+                {(scale) => (
+                  <div class="scalebar mono" title="Map scale">
+                    <i style={`width:${Math.round(scale().px)}px`} />
+                    <span>{scale().km >= 1 ? `${scale().km} km` : `${scale().km * 1000} m`}</span>
+                  </div>
+                )}
+              </Show>
             </div>
-          </div>
+            <details class="history">
+              <summary>History &amp; timeline</summary>
+              <div class="timeline">
+                <Show
+                  when={focus()}
+                  fallback={
+                    <>
+                      <div class="tlrow">
+                        <span
+                          class="cap"
+                          style="width:78px"
+                          title={
+                            timeline().real
+                              ? `${timeline().total.toLocaleString()} articles in the last 24 h (database)`
+                              : (timeline().error ?? "History unavailable")
+                          }
+                        >
+                          Last 24h
+                        </span>
+                        <div class="bars">
+                          <For each={timeline().bars}>
+                            {(height) => <i style={`height:${height}%`} />}
+                          </For>
+                          <span class="now" />
+                        </div>
+                        <button class="chip" title="Jump to the newest articles" onClick={goLive}>
+                          ● Live
+                        </button>
+                      </div>
+                      <div class="ticks">
+                        <span>−24h</span>
+                        <span>−18h</span>
+                        <span>−12h</span>
+                        <span>−6h</span>
+                        <span>now</span>
+                      </div>
+                    </>
+                  }
+                >
+                  <div class="tlrow">
+                    <span class="cap" style="width:78px">
+                      This thread
+                    </span>
+                    <div class="track">
+                      <For each={focusTimeline()}>
+                        {(event) => (
+                          <button
+                            class={`ev ${event.showLabel ? "" : "dotonly"}`}
+                            style={`left:${event.left}%;--c:${event.color}`}
+                            title={event.title}
+                            aria-label={event.title}
+                            onClick={() => liveGlobe?.focusStoryId(event.storyId)}
+                          >
+                            {event.showLabel ? event.label : ""}
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </div>
+                  <div class="ticks">
+                    <span title={focusTimeline()[0]?.title}>{threadStartLabel()}</span>
+                    <span>linked stories at their last update</span>
+                    <span>now</span>
+                  </div>
+                </Show>
+              </div>
+            </details>
+            <details class="map-help">
+              <summary>Map guidance</summary>
+              <p>
+                Bright rings mark newly mapped news. Select a point or headline for details. Use
+                zoom and Reset to explore.
+              </p>
+              <p class="desktop-only">
+                ↑ ↓ select articles · Esc clears focus · ⌘/Ctrl K opens search. Hover previews a
+                story.
+              </p>
+              <p>
+                On touch screens, drag the globe and pinch to zoom. Scroll the latest list to hold
+                your reading position; Back to latest resumes.
+              </p>
+            </details>
+          </section>
         </Show>
         <Show when={globe().storyCount === 0}>
           <div class="stage-empty glass">
@@ -3152,44 +3480,6 @@ export function App() {
             </span>
           </div>
         </Show>
-        <div class="bl glass">
-          <div class="legend">
-            <div class="row">
-              <span class="ln" style="--c:#ffc25c" />
-              Causal
-            </div>
-            <div class="row">
-              <span class="ln" style="--c:#ff6fd8" />
-              Reaction
-            </div>
-            <div class="row">
-              <span class="ln dash" style="--c:#5ef2ff" />
-              Thematic
-            </div>
-          </div>
-          <div class="strength-key">
-            <span>
-              <i style="border-top-width:1px;opacity:.5" />
-              loose
-            </span>
-            <span>
-              <i style="border-top-width:2px;opacity:.8" />
-              related
-            </span>
-            <span>
-              <i style="border-top-width:3px" />
-              strong
-            </span>
-          </div>
-          <Show when={globe().scale}>
-            {(scale) => (
-              <div class="scalebar mono" title="Map scale">
-                <i style={`width:${Math.round(scale().px)}px`} />
-                <span>{scale().km >= 1 ? `${scale().km} km` : `${scale().km * 1000} m`}</span>
-              </div>
-            )}
-          </Show>
-        </div>
         <div class="br">
           <button
             class="ibtn"
@@ -3305,342 +3595,216 @@ export function App() {
         </span>
       </main>
 
-      <aside
-        id="story-panel"
-        class={`side ${sidePanelOpen() ? "side-open" : ""}`}
-        aria-label="Story panel"
-      >
-        <div class="side-panel-bar">
-          <span class="cap">Story panel</span>
-          <button
-            class="text-btn"
-            aria-label="Hide story panel"
-            onClick={() => setSidePanelOpen(false)}
-          >
-            ×
-          </button>
-        </div>
-        <Show
-          when={focus()}
-          fallback={
-            <>
-              <div class="sec side-head">
-                <span class="cap">Live threads</span>
-                <span class="cap">by momentum</span>
-              </div>
-              <div class="sec side-threads">
-                <Show
-                  when={topStories().length > 0}
-                  fallback={
-                    <div class="side-empty">
-                      <span class="cap">No stories yet</span>
-                      <p>The side panel will show the strongest threads once stories land.</p>
-                    </div>
-                  }
-                >
-                  <For each={topStories()}>
-                    {(story) => (
-                      <button class="thread" onClick={() => focusTopStory(story.story)}>
-                        <span class="cap">
-                          {categoryLabel(story.category)} · {story.story.sourceCount} sources ·{" "}
-                          {story.degree} links
-                        </span>
-                        <p class="ttl">{story.story.title}</p>
-                        <div class="foot">
-                          <span>{story.place}</span>
-                          <span>
-                            strongest{" "}
-                            {story.strongestVerified > 0 ? story.strongestVerified.toFixed(2) : "—"}
-                          </span>
-                        </div>
-                      </button>
-                    )}
-                  </For>
-                </Show>
-              </div>
-            </>
-          }
+      <Show when={sidePanelOpen() && (focus() || selectedItem())}>
+        <aside
+          id="story-panel"
+          class="side side-open"
+          role="region"
+          aria-label="Selected story details"
+          tabindex="-1"
         >
-          {(details) => (
-            <>
-              <div class="sec side-head">
-                <span class="cap" style={`color:${hexColor(details().story.category)}`}>
-                  {categoryLabel(details().story.category)} · Story
-                  <Show when={storyDetails()?.story.category_backend === "rule"}>
-                    <span class="approx"> · approx</span>
-                  </Show>
-                </span>
-                <button
-                  class="text-btn"
-                  aria-label="Clear focus and show global view"
-                  onClick={clearFocus}
-                >
-                  Global view ×
-                </button>
-              </div>
-              <div class="sec">
-                <h1>{storyText()?.title || details().story.title}</h1>
-                <FocusedSourceAction />
-                <div class="facts">
-                  <span>
-                    first seen{" "}
-                    <time
-                      title={displayDateTime(Number(details().story.firstSeen) * 1000)}
-                      aria-label={`First seen ${displayDateTime(Number(details().story.firstSeen) * 1000)}`}
-                    >
-                      <b>{relativeTime(Number(details().story.firstSeen), now())}</b>
-                    </time>
-                  </span>
-                  <span>
-                    <b>{details().hud.story.sources}</b> sources
-                  </span>
-                  <span>
-                    updated{" "}
-                    <time
-                      title={displayDateTime(Number(details().story.updatedAt) * 1000)}
-                      aria-label={`Updated ${displayDateTime(Number(details().story.updatedAt) * 1000)}`}
-                    >
-                      <b>{relativeTime(Number(details().story.updatedAt), now())}</b>
-                    </time>
-                  </span>
-                </div>
-              </div>
-              <Show when={view().zoom >= 8 && distanceRows().length > 0}>
-                <div class="sec distance-list">
-                  <span class="cap">
-                    Distances from{" "}
-                    {focus() ? compactPlaceName(focus()!.live.place) : "the focused story"}
-                  </span>
-                  <For each={distanceRows().slice(0, 4)}>
-                    {(link) => (
-                      <span class="distance-row">
-                        <b>{compactPlaceName(link.place)}</b>
-                        <span class="mono">
-                          {(link.distanceKm ?? 0) >= 1000
-                            ? `${Math.round(link.distanceKm ?? 0).toLocaleString("en-US")} km`
-                            : `${(link.distanceKm ?? 0).toFixed((link.distanceKm ?? 0) >= 10 ? 0 : 1)} km`}
-                        </span>
-                      </span>
-                    )}
-                  </For>
-                </div>
-              </Show>
-              <div class="sec">
-                <Show when={storyText()?.available && storyText()?.provenance === "generated"}>
-                  <span class="agentk">
-                    AGENT BRIEF · from {details().hud.story.sources} sources
-                  </span>
-                </Show>
-                <Show when={storyText()?.available && storyText()?.provenance === "source_snippet"}>
-                  <span class="agentk">
-                    SOURCE EXCERPT · from {details().hud.story.sources} sources
-                  </span>
-                </Show>
-                <Show
-                  when={storyText()?.available}
-                  fallback={
-                    <p class="brief muted">
-                      {storyText()?.loading
-                        ? "Generating brief…"
-                        : "No agent brief for this story. The headline and sources stand on their own."}
-                    </p>
-                  }
-                >
-                  <p class="brief">{storyText()!.brief}</p>
-                </Show>
-              </div>
-              <div class="sec">
-                <span class="cap">
-                  Places
-                  <Show when={storyDetails()?.story.place_degraded}>
-                    <span class="approx"> · approx</span>
-                  </Show>
-                </span>
-                <For each={places().slice(0, 8)}>
-                  {(place) => (
-                    <div class="place">
-                      <span
-                        class={place.key === primaryPlaceKey() ? "fill" : "ring"}
-                        style={`--c:${hexColor(details().story.category)}`}
-                      />
-                      <span class="role">{roleLabel(place.role)}</span>
-                      <span class="place-name" title={place.fullName}>
-                        {place.name}
-                      </span>
-                      <span class="prec">
-                        {precisionLabel(place.precision)}
-                        {place.count > 1 ? ` ×${place.count}` : ""}
-                      </span>
-                    </div>
-                  )}
-                </For>
-                <Show when={places().length > 8}>
-                  <span class="cap">+{places().length - 8} more places</span>
-                </Show>
-                <Show when={partyCount() > 6}>
-                  <span class="cap">Multi-region · {partyCount()} parties</span>
-                </Show>
-              </div>
-              <div class="sec">
-                <SourceArticles />
-              </div>
-              <Show when={details().hud.links.length > 0}>
-                <div class="sec side-links">
-                  <For each={linkTiers()}>
-                    {(tier) => (
-                      <>
-                        <div class="tierh">
-                          <span class="cap">{tier.label}</span>
-                          <span class="cap">{tier.links.length}</span>
-                        </div>
-                        <For each={tier.links}>
-                          {(link) => (
-                            <button
-                              class="lk"
-                              style={`--c:${link.type === 0 ? "#ffc25c" : link.type === 1 ? "#ff6fd8" : "#5ef2ff"}`}
-                              onClick={() => {
-                                const info = liveGlobe?.linkInfo(link.index);
-                                if (info) openLink(info);
-                              }}
-                            >
-                              <span class="k">
-                                {typeName(link.type)}{" "}
-                                {link.direction === 1 ? "←" : link.direction === 0 ? "→" : "·"}{" "}
-                                {link.unverified ? "unverified · " : ""}
-                                {link.place.toUpperCase()}
-                              </span>
-                              <span class="sbar">
-                                {link.strength.toFixed(2)}
-                                <i style={`--v:${Math.round(link.strength * 100)}%`} />
-                              </span>
-                              <span class="t">{link.title}</span>
-                            </button>
-                          )}
-                        </For>
-                      </>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </>
-          )}
-        </Show>
-        <div class="sec side-stats">
-          <div class="stats">
-            <div class="stat">
-              <span class="cap">Stories</span>
-              <div class="v">{storyCount().toLocaleString()}</div>
-            </div>
-            <div class="stat">
-              <span class="cap">Links</span>
-              <div class="v">{linkCount().toLocaleString()}</div>
-            </div>
-            <div class="stat">
-              <span class="cap">Sources</span>
-              <div class="v">{health().sourcesTotal.toLocaleString()}</div>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <Show when={focus()}>
-        <div class="mobile-story glass" role="region" aria-label="Focused story">
-          {/* Only the handle switches stories; the body below scrolls. */}
           <div
-            class="mobile-story-grab"
+            class="detail-grab"
             aria-hidden="true"
             onTouchStart={(event) => {
               sheetTouchStartY = event.touches[0]?.clientY ?? 0;
             }}
             onTouchEnd={(event) => {
-              const endY = event.changedTouches[0]?.clientY ?? sheetTouchStartY;
-              const direction = sheetSwipeDirection(sheetTouchStartY, endY);
+              const direction = sheetSwipeDirection(
+                sheetTouchStartY,
+                event.changedTouches[0]?.clientY ?? sheetTouchStartY,
+              );
               if (direction !== 0) moveStorySelection(direction);
             }}
           />
-          <div class="mobile-story-head">
-            <button
-              class="text-btn"
-              aria-label="Back to the wire"
-              onClick={() => {
-                clearFocus();
-                setWireOpen(true);
-              }}
-            >
-              ← Wire
-            </button>
-            <span class="cap">Focused story</span>
-            <button
-              class="text-btn mobile-story-close"
-              aria-label="Close story"
-              onClick={clearFocus}
-            >
-              ×
+          <div class="side-panel-bar">
+            <span class="cap">Selected {focus() ? "story" : "article"}</span>
+            <button class="text-btn" aria-label="Close story details" onClick={clearFocus}>
+              Close ×
             </button>
           </div>
-          <div class="mobile-story-scroll">
-            <h2>{storyText()?.title || focus()!.story.title}</h2>
-            <FocusedSourceAction />
-            <div class="facts">
-              <span>
-                <b>{focus()!.hud.story.sources}</b> sources
-              </span>
-              <span>
-                <b>{focus()!.hud.links.length}</b> links
-              </span>
-              <span>{focus()!.hud.story.place}</span>
-              <time
-                title={displayDateTime(Number(focus()!.story.firstSeen) * 1000)}
-                aria-label={`First seen ${displayDateTime(Number(focus()!.story.firstSeen) * 1000)}`}
-              >
-                First seen {displayTime(Number(focus()!.story.firstSeen) * 1000)}
-              </time>
-            </div>
+          <div class="detail-scroll">
             <Show
-              when={storyText()?.available}
-              fallback={<p class="brief muted">Brief not available yet.</p>}
+              when={focus()}
+              fallback={
+                <div class="sec">
+                  <h1>{selectedItem()?.row.title || "Selected article"}</h1>
+                  <FocusedSourceAction />
+                  <p class="scope-note">
+                    {selectedItem() ? wirePlace(selectedItem()!.row).text : "Location pending"}.
+                    Story details are not ready yet.
+                  </p>
+                </div>
+              }
             >
-              <p class="brief">{storyText()!.brief}</p>
-            </Show>
-            <SourceArticles />
-            <Show when={focus()!.hud.links.length > 0}>
-              <div class="mobile-links">
-                <For each={linkTiers()}>
-                  {(tier) => (
-                    <>
-                      <div class="tierh">
-                        <span class="cap">{tier.label}</span>
-                        <span class="cap">{tier.links.length}</span>
-                      </div>
-                      <For each={tier.links}>
-                        {(link) => (
-                          <button
-                            class="mobile-link"
-                            onClick={() => {
-                              const info = liveGlobe?.linkInfo(link.index);
-                              if (info) openLink(info);
-                            }}
+              {(details) => (
+                <>
+                  <div class="sec">
+                    <h1>
+                      {focusedSource()?.exact
+                        ? focusedSource()!.article.title
+                        : storyText()?.title || details().story.title}
+                    </h1>
+                    <p class="scope-note">{details().hud.story.place}</p>
+                    <FocusedSourceAction />
+                    <details class="story-times">
+                      <summary>Story timestamps &amp; source count</summary>
+                      <div class="facts">
+                        <span>
+                          first seen{" "}
+                          <time
+                            title={displayDateTime(Number(details().story.firstSeen) * 1000)}
+                            aria-label={`First seen ${displayDateTime(Number(details().story.firstSeen) * 1000)}`}
                           >
-                            <span class="mobile-link-main">
-                              <span class="mobile-link-k">
-                                {typeName(link.type)}{" "}
-                                {link.direction === 1 ? "←" : link.direction === 0 ? "→" : "·"}{" "}
-                                {link.place}
+                            <b>{relativeTime(Number(details().story.firstSeen), now())}</b>
+                          </time>
+                        </span>
+                        <span>
+                          <b>{details().hud.story.sources}</b> sources
+                        </span>
+                        <span>
+                          updated{" "}
+                          <time
+                            title={displayDateTime(Number(details().story.updatedAt) * 1000)}
+                            aria-label={`Updated ${displayDateTime(Number(details().story.updatedAt) * 1000)}`}
+                          >
+                            <b>{relativeTime(Number(details().story.updatedAt), now())}</b>
+                          </time>
+                        </span>
+                      </div>
+                    </details>
+                  </div>
+
+                  <Show when={storyText()?.available && storyText()?.brief}>
+                    <div class="sec">
+                      <span class="agentk">
+                        {storyText()?.provenance === "source_snippet" ? "Source excerpt" : "Brief"}
+                      </span>
+                      <p class="brief">{storyText()!.brief}</p>
+                    </div>
+                  </Show>
+                  <details class="provenance">
+                    <summary>Places &amp; provenance</summary>
+                    <Show when={view().zoom >= 8 && distanceRows().length > 0}>
+                      <div class="sec distance-list">
+                        <span class="cap">
+                          Distances from{" "}
+                          {focus() ? compactPlaceName(focus()!.live.place) : "the focused story"}
+                        </span>
+                        <For each={distanceRows().slice(0, 4)}>
+                          {(link) => (
+                            <span class="distance-row">
+                              <b>{compactPlaceName(link.place)}</b>
+                              <span class="mono">
+                                {(link.distanceKm ?? 0) >= 1000
+                                  ? `${Math.round(link.distanceKm ?? 0).toLocaleString("en-US")} km`
+                                  : `${(link.distanceKm ?? 0).toFixed((link.distanceKm ?? 0) >= 10 ? 0 : 1)} km`}
                               </span>
-                              <span class="mobile-link-t">{link.title}</span>
                             </span>
-                            <b>{link.strength.toFixed(2)}</b>
-                          </button>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <div class="sec">
+                      <span class="cap" style={`color:${hexColor(details().story.category)}`}>
+                        {categoryLabel(details().story.category)}
+                        {storyDetails()?.story.category_backend === "rule"
+                          ? " · approximate classification"
+                          : ""}
+                      </span>
+                      <span class="cap">
+                        Places
+                        <Show when={storyDetails()?.story.place_degraded}>
+                          <span class="approx"> · approx</span>
+                        </Show>
+                      </span>
+                      <For each={places().slice(0, 8)}>
+                        {(place) => (
+                          <div class="place">
+                            <span
+                              class={place.key === primaryPlaceKey() ? "fill" : "ring"}
+                              style={`--c:${hexColor(details().story.category)}`}
+                            />
+                            <span class="role">{roleLabel(place.role)}</span>
+                            <span class="place-name" title={place.fullName}>
+                              {place.name}
+                            </span>
+                            <span class="prec">
+                              {precisionLabel(place.precision)}
+                              {place.count > 1 ? ` ×${place.count}` : ""}
+                            </span>
+                          </div>
                         )}
                       </For>
-                    </>
-                  )}
-                </For>
-              </div>
+                      <Show when={places().length > 8}>
+                        <span class="cap">+{places().length - 8} more places</span>
+                      </Show>
+                      <Show when={partyCount() > 6}>
+                        <span class="cap">Multi-region · {partyCount()} parties</span>
+                      </Show>
+                    </div>
+                  </details>
+                  <details class="coverage">
+                    <summary>Sources &amp; related coverage</summary>
+                    <div class="sec">
+                      <SourceArticles />
+                    </div>
+                    <Show when={details().hud.links.length > 0}>
+                      <div class="sec side-links">
+                        <For each={linkTiers()}>
+                          {(tier) => (
+                            <>
+                              <div class="tierh">
+                                <span class="cap">{tier.label}</span>
+                                <span class="cap">{tier.links.length}</span>
+                              </div>
+                              <For each={tier.links}>
+                                {(link) => (
+                                  <button
+                                    class="lk"
+                                    style={`--c:${link.type === 0 ? "#ffc25c" : link.type === 1 ? "#ff6fd8" : "#5ef2ff"}`}
+                                    onClick={() => {
+                                      const info = liveGlobe?.linkInfo(link.index);
+                                      if (info) openLink(info);
+                                    }}
+                                  >
+                                    <span class="k">
+                                      {typeName(link.type)}{" "}
+                                      {link.direction === 1
+                                        ? "←"
+                                        : link.direction === 0
+                                          ? "→"
+                                          : "·"}{" "}
+                                      {link.unverified ? "unverified · " : ""}
+                                      {link.place.toUpperCase()}
+                                    </span>
+                                    <span class="sbar">
+                                      {link.strength.toFixed(2)}
+                                      <i style={`--v:${Math.round(link.strength * 100)}%`} />
+                                    </span>
+                                    <span class="t">{link.title}</span>
+                                  </button>
+                                )}
+                              </For>
+                            </>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </details>
+                </>
+              )}
             </Show>
           </div>
-          <span class="mobile-story-swipe">DRAG HANDLE ↕ · NEXT / PREVIOUS</span>
-        </div>
+          <div class="detail-navigation">
+            <button class="text-btn" onClick={() => moveStorySelection(-1)}>
+              ← Previous story
+            </button>
+            <button class="text-btn" onClick={() => moveStorySelection(1)}>
+              Next story →
+            </button>
+          </div>
+        </aside>
       </Show>
 
       <Show when={alertsOpen()}>
@@ -3900,69 +4064,6 @@ export function App() {
           </For>
         </div>
       </Show>
-
-      <footer class="timeline">
-        <Show
-          when={focus()}
-          fallback={
-            <>
-              <div class="tlrow">
-                <span
-                  class="cap"
-                  style="width:78px"
-                  title={
-                    timeline().real
-                      ? `${timeline().total.toLocaleString()} articles in the last 24 h (database)`
-                      : (timeline().error ?? "History unavailable")
-                  }
-                >
-                  Last 24h
-                </span>
-                <div class="bars">
-                  <For each={timeline().bars}>{(height) => <i style={`height:${height}%`} />}</For>
-                  <span class="now" />
-                </div>
-                <button class="chip" title="Jump to the newest articles" onClick={goLive}>
-                  ● Live
-                </button>
-              </div>
-              <div class="ticks">
-                <span>−24h</span>
-                <span>−18h</span>
-                <span>−12h</span>
-                <span>−6h</span>
-                <span>now</span>
-              </div>
-            </>
-          }
-        >
-          <div class="tlrow">
-            <span class="cap" style="width:78px">
-              This thread
-            </span>
-            <div class="track">
-              <For each={focusTimeline()}>
-                {(event) => (
-                  <button
-                    class={`ev ${event.showLabel ? "" : "dotonly"}`}
-                    style={`left:${event.left}%;--c:${event.color}`}
-                    title={event.title}
-                    aria-label={event.title}
-                    onClick={() => liveGlobe?.focusStoryId(event.storyId)}
-                  >
-                    {event.showLabel ? event.label : ""}
-                  </button>
-                )}
-              </For>
-            </div>
-          </div>
-          <div class="ticks">
-            <span title={focusTimeline()[0]?.title}>{threadStartLabel()}</span>
-            <span>linked stories at their last update</span>
-            <span>now</span>
-          </div>
-        </Show>
-      </footer>
     </div>
   );
 }

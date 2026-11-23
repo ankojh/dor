@@ -91,6 +91,7 @@ export class LiveState {
   private promptKey = "";
   seq = 0;
   lastWireAt: number | null = null;
+  lastArrivalAt: number | null = null;
 
   constructor(epochMs = Date.now()) {
     this.epochMs = epochMs;
@@ -114,6 +115,7 @@ export class LiveState {
     this.storyDims.clear();
     this.linkDims.clear();
     this.lastWireAt = null;
+    this.lastArrivalAt = null;
     this.promptMatches.clear();
     this.retainedMatches.clear();
     this.pendingMatches.clear();
@@ -202,6 +204,7 @@ export class LiveState {
           break;
         }
         this.arrivals.accept(rowKey(next), Date.now(), false);
+        this.lastArrivalAt = Date.now();
         const row = this.remember(next);
         this.rippleRows.set(rowKey(row), row);
         while (this.rippleRows.size > WIRE_LIMIT)

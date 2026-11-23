@@ -81,6 +81,7 @@ function postStatus(connection: WorkerStatus["connection"], error?: string): voi
     connection,
     lastSeq,
     lastWireAt: state.lastWireAt,
+    lastArrivalAt: state.lastArrivalAt,
     reconnectInMs: reconnectAt > Date.now() ? reconnectAt - Date.now() : null,
     health,
     ...(error ? { error } : {}),

@@ -25,7 +25,6 @@ import { groupLinksByStrength } from "./ui/links";
 import { nextSearchIndex } from "./ui/search";
 import { sheetSwipeDirection } from "./ui/sheet-gesture";
 import {
-  sortWireItems,
   wireJoin,
   wireMetadataProvenance,
   wirePlace,
@@ -34,6 +33,7 @@ import {
   wireTime,
   type WireStoryContext,
 } from "./live/wire-display";
+import { sortArrivals } from "./live/wire-order";
 import {
   AlertInbox,
   approximateLabel,
@@ -83,12 +83,15 @@ type WireItem = {
   row: WireRow;
   key: string;
   receivedAt: number;
+  /** Monotonic arrival ordinal for same-millisecond receipt ties. */
+  ordinal: number;
   hydrated: boolean;
 };
 
-type DisplayRow =
-  | { kind: "article"; key: string; item: WireItem }
-  | { kind: "burst"; key: string; count: number; source: string; at: number };
+type DisplayRow = { kind: "article"; key: string; item: WireItem };
+
+/** Live arrivals keep their New text-and-background treatment this long. */
+const NEW_TREATMENT_MS = 8_000;
 
 function clockText(ms: number): string {
   return new Date(ms).toISOString().slice(11, 19);
@@ -413,14 +416,18 @@ export function App() {
   let workerFrameReady = true;
   let workerBounds: unknown = null;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  let freshTimer: ReturnType<typeof setTimeout> | null = null;
   let clockTimer: ReturnType<typeof setInterval> | null = null;
   let histogramTimer: ReturnType<typeof setInterval> | null = null;
+  // Monotonic ordinal for same-millisecond arrival ties. Never resets while
+  // the app is mounted, so receipt order stays stable across batches.
+  let nextOrdinal = 0;
+  // key -> expiry timestamp for the 8 s New treatment, pruned as `now` ticks.
+  const newExpiry = new Map<string, number>();
 
   const [now, setNow] = createSignal(Date.now());
   const [connection, setConnection] = createSignal<ConnectionState>("connecting");
   const [lastSeq, setLastSeq] = createSignal(0);
-  const [lastWireAt, setLastWireAt] = createSignal<number | null>(null);
+  const [lastArrivalAt, setLastArrivalAt] = createSignal<number | null>(null);
   const [reconnectIn, setReconnectIn] = createSignal<number | null>(null);
   const [health, setHealth] = createSignal<SourceHealth>({
     ok: null,
@@ -471,9 +478,9 @@ export function App() {
     return storyId ? storyContexts.get(storyId) : undefined;
   };
   const [freshKeys, setFreshKeys] = createSignal<Set<string>>(new Set<string>());
-  const [pausedByHover, setPausedByHover] = createSignal(false);
+  const [pausedByUser, setPausedByUser] = createSignal(false);
   const [scrollTop, setScrollTop] = createSignal(0);
-  const [expandedBatches, setExpandedBatches] = createSignal<Set<string>>(new Set());
+  const [wireOverflow, setWireOverflow] = createSignal(false);
   const [selectedArticle, setSelectedArticle] = createSignal<string | null>(null);
   const [layersOpen, setLayersOpen] = createSignal(false);
   const [searchFocused, setSearchFocused] = createSignal(false);
@@ -510,7 +517,7 @@ export function App() {
   const [alertList, setAlertList] = createSignal<AlertRecord[]>([]);
   const [alertsOpen, setAlertsOpen] = createSignal(false);
   const [sidePanelOpen, setSidePanelOpen] = createSignal(false);
-  const [wireOpen, setWireOpen] = createSignal(false);
+  const [wireOpen, setWireOpen] = createSignal(true);
   const [ntfyCopied, setNtfyCopied] = createSignal<string | null>(null);
   const [alertDraftPrompt, setAlertDraftPrompt] = createSignal("");
   const [alertDraftMinSources, setAlertDraftMinSources] = createSignal(0);
@@ -545,6 +552,17 @@ export function App() {
   const pendingWire: WireItem[] = [];
   const alertInbox = new AlertInbox();
   const seen = new Set<string>();
+  // Bounded identity: the oldest ids are forgotten past 1000, so a very long
+  // session cannot grow this set without bound. A forgotten id that is later
+  // redelivered is treated as a fresh arrival again (documented tradeoff).
+  const rememberSeen = (key: string): void => {
+    seen.add(key);
+    while (seen.size > 1000) {
+      const oldest = seen.values().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+  };
   const briefs = new BriefLoader(
     fetchStoryBrief,
     () => focus()?.storyId ?? null,
@@ -570,11 +588,11 @@ export function App() {
   let ntfyCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInitialStory = initialHash.get("story") ?? initialQuery.get("story");
 
-  const paused = createMemo(() => pausedByHover() || scrollTop() > 6);
-  const ingestLag = createMemo(() => {
-    const at = lastWireAt();
-    if (!at) return null;
-    return Math.max(0, Math.round(now() / 1000 - at));
+  const paused = createMemo(() => pausedByUser() || scrollTop() > 6);
+  const arrivalAgeLabel = createMemo(() => {
+    const at = lastArrivalAt();
+    if (at === null || at <= 0) return "no arrival yet";
+    return `arrival ${relativeTime(Math.floor(at / 1000), now())}`;
   });
   const utc = createMemo(() => clockText(now()));
   const storyCount = createMemo(() => globe().storyCount);
@@ -716,42 +734,10 @@ export function App() {
   };
 
   const displayRows = createMemo<DisplayRow[]>(() => {
-    const rows = visibleWireRows();
-    const expanded = expandedBatches();
-    const result: DisplayRow[] = [];
-    let index = 0;
-    while (index < rows.length) {
-      const current = rows[index]!;
-      const source = current.row.source.toUpperCase();
-      const isBurst = source.includes("GDELT");
-      if (isBurst) {
-        let end = index + 1;
-        while (
-          end < rows.length &&
-          rows[end]!.row.source.toUpperCase().includes("GDELT") &&
-          Math.floor(Number(rows[end]!.row.at) / 60) === Math.floor(Number(current.row.at) / 60)
-        ) {
-          end++;
-        }
-        const count = end - index;
-        const batchKey = `gdelt:${Number(current.row.at)}:${current.key}`;
-        if (count > 1 && !expanded.has(batchKey)) {
-          result.push({ kind: "article", key: current.key, item: current });
-          result.push({
-            kind: "burst",
-            key: batchKey,
-            count: count - 1,
-            source: "GDELT",
-            at: Number(current.row.at),
-          });
-          index = end;
-          continue;
-        }
-      }
-      result.push({ kind: "article", key: current.key, item: current });
-      index++;
-    }
-    return result;
+    // Every delivered article stays represented as its own row; GDELT bulk
+    // rows are no longer collapsed by source/time, so none are hidden behind
+    // an expandable "+N more" burst.
+    return visibleWireRows().map((item) => ({ kind: "article", key: item.key, item }));
   });
 
   const virtualizer = createVirtualizer({
@@ -902,7 +888,10 @@ export function App() {
         pendingWire[pendingIndex] = {
           row: mergeWireRow(previous.row, row),
           key,
-          receivedAt: Date.now(),
+          // Preserve first receipt and ordinal: a clean → placed → scored
+          // update is the same arrival, never a new one.
+          receivedAt: previous.receivedAt,
+          ordinal: previous.ordinal,
           // A live update to a row first seen in the snapshot does not turn
           // history into an arrival; keep it out of the rolling rate.
           hydrated: previous.hydrated,
@@ -913,11 +902,14 @@ export function App() {
         updates.push({ key, row });
         continue;
       }
-      seen.add(key);
-      pendingWire.push({ row, key, receivedAt: Date.now(), hydrated });
+      rememberSeen(key);
+      pendingWire.push({ row, key, receivedAt: Date.now(), ordinal: nextOrdinal++, hydrated });
       if (pendingWire.length > 1000) {
         const removed = pendingWire.shift();
         if (removed) seen.delete(removed.key);
+        // Honest overflow: the pending buffer evicted at least one row while
+        // the reader held the list, so the count can no longer be exact.
+        setWireOverflow(true);
       }
       added++;
     }
@@ -926,16 +918,14 @@ export function App() {
       setWireRows((previous) => previous.filter((item) => !gone.has(item.key)));
     }
     if (updates.length > 0) {
-      // The wire row was already visible; update metadata in place. This is
-      // the article.clean -> article.placed transition and must not duplicate.
-      // Publish times can change with the update, so re-sort after merging.
+      // The wire row was already visible; update metadata in place without
+      // reordering. This is the article.clean -> article.placed transition and
+      // must not duplicate or move the row from its first-receipt position.
       setWireRows((previous) =>
-        sortWireItems(
-          previous.map((item) => {
-            const update = updates.find((candidate) => candidate.key === item.key);
-            return update ? { ...item, row: mergeWireRow(item.row, update.row) } : item;
-          }),
-        ),
+        previous.map((item) => {
+          const update = updates.find((candidate) => candidate.key === item.key);
+          return update ? { ...item, row: mergeWireRow(item.row, update.row) } : item;
+        }),
       );
     }
     if (added === 0) return;
@@ -946,26 +936,56 @@ export function App() {
     scheduleFlush();
   };
 
+  // Mark a freshly received live article "New" for 8 s. Snapshot hydration,
+  // filter snapshots, replayed known ids and metadata updates never call this.
+  const markNew = (keys: string[]): void => {
+    if (keys.length === 0) return;
+    const expiresAt = Date.now() + NEW_TREATMENT_MS;
+    for (const key of keys) newExpiry.set(key, expiresAt);
+    setFreshKeys((previous) => {
+      const next = new Set(previous);
+      for (const key of keys) next.add(key);
+      return next;
+    });
+  };
+
+  // Prune expired New marks as the clock ticks, so a row's New treatment lasts
+  // a full 8 s without a per-row timer and never outlives its window.
+  createEffect(() => {
+    void now(); // re-run once a second as the clock ticks
+    const deadline = Date.now();
+    const expired: string[] = [];
+    for (const [key, at] of newExpiry) {
+      if (at <= deadline) {
+        newExpiry.delete(key);
+        expired.push(key);
+      }
+    }
+    if (expired.length > 0) {
+      setFreshKeys((previous) => {
+        const next = new Set(previous);
+        for (const key of expired) next.delete(key);
+        return next;
+      });
+    }
+  });
+
   const flushWire = (): void => {
     if (paused() || pendingWire.length === 0) return;
     const batch = pendingWire.splice(0);
     setWireRows((previous) => {
-      // Strict newest-first by effective publish time. Arrival order is not
-      // publish order: a poll can deliver a batch oldest-last, and a source
-      // dateline can carry a wrong timezone.
-      const all = sortWireItems([...batch, ...previous]);
+      // Live arrivals ahead of history, newest receipt first; history stays
+      // publication-sorted. A poll can deliver a batch oldest-last, and a
+      // source dateline can carry a wrong timezone, so arrival order is the
+      // only stable signal for what is "newest".
+      const all = sortArrivals([...batch, ...previous]);
       const kept = all.slice(0, 1000);
       for (const item of all.slice(1000)) seen.delete(item.key);
       return kept;
     });
-    const fresh = new Set(batch.map((item) => item.key));
-    setFreshKeys(new Set<string>(fresh));
-    if (freshTimer !== null) clearTimeout(freshTimer);
-    freshTimer = setTimeout(() => {
-      freshTimer = null;
-      setFreshKeys(new Set<string>());
-    }, 320);
+    markNew(batch.filter((item) => !item.hydrated).map((item) => item.key));
     setPendingNew(0);
+    setWireOverflow(false);
   };
 
   const scheduleFlush = (): void => {
@@ -976,15 +996,23 @@ export function App() {
     }, 100);
   };
 
-  const resumeAndFlush = (): void => {
-    setPausedByHover(false);
+  /** One click returns to the top and releases the hold without a smooth-scroll race. */
+  const backToLatest = (): void => {
+    setPausedByUser(false);
     setScrollTop(0);
-    scrollElement?.scrollTo({ top: 0, behavior: "smooth" });
+    // Instant jump: a smooth scroll animates scrollTop past the hold threshold
+    // and re-pauses insertion before it completes, so Back to latest uses an
+    // immediate scroll and flushes synchronously.
+    scrollElement?.scrollTo({ top: 0, behavior: "auto" });
     if (flushTimer !== null) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
     flushWire();
+  };
+
+  const togglePause = (): void => {
+    setPausedByUser((paused) => !paused);
   };
 
   createEffect(() => {
@@ -1444,7 +1472,7 @@ export function App() {
   const applyStatus = (status: WorkerStatus): void => {
     setConnection(status.connection);
     setLastSeq(status.lastSeq);
-    setLastWireAt(status.lastWireAt);
+    setLastArrivalAt(status.lastArrivalAt ?? null);
     setReconnectIn(status.reconnectInMs);
     setHealth(status.health);
   };
@@ -1457,8 +1485,11 @@ export function App() {
       case "init":
         seen.clear();
         pendingWire.length = 0;
+        newExpiry.clear();
+        setFreshKeys(new Set<string>());
         setWireRows([]);
         setPendingNew(0);
+        setWireOverflow(false);
         // Keep the selected row: a reconnect snapshot preserves the focused
         // story, so the user's row must not jump back to the newest one.
         setLastSeq(message.seq);
@@ -1481,8 +1512,11 @@ export function App() {
       case "resync":
         seen.clear();
         pendingWire.length = 0;
+        newExpiry.clear();
+        setFreshKeys(new Set<string>());
         setWireRows([]);
         setPendingNew(0);
+        setWireOverflow(false);
         setLastSeq(0);
         setStoryContexts([]);
         break;
@@ -1707,7 +1741,6 @@ export function App() {
       if (clockTimer !== null) clearInterval(clockTimer);
       if (histogramTimer !== null) clearInterval(histogramTimer);
       if (flushTimer !== null) clearTimeout(flushTimer);
-      if (freshTimer !== null) clearTimeout(freshTimer);
       briefs.dispose();
       if (hashTimer !== null) clearTimeout(hashTimer);
       if (ntfyCopyTimer !== null) clearTimeout(ntfyCopyTimer);
@@ -1790,7 +1823,7 @@ export function App() {
   const goLive = (): void => {
     setNow(Date.now());
     void loadHistogram();
-    resumeAndFlush();
+    backToLatest();
   };
 
   const partOfStory = createMemo(() => {
@@ -1817,14 +1850,6 @@ export function App() {
 
   const focusTopStory = (story: StorySummary): void => {
     liveGlobe?.focusStoryId(story.id);
-  };
-
-  const expandBatch = (key: string): void => {
-    setExpandedBatches((previous) => {
-      const next = new Set(previous);
-      next.add(key);
-      return next;
-    });
   };
 
   const liveLabel = createMemo(() => connectionLabel(connection()));
@@ -2116,7 +2141,9 @@ export function App() {
           </Show>
           <span class={`health ${healthClass(health())}`} title={health().detail}>
             {healthLabel(health())}
-            <b>{ingestLag() === null ? "LAG —" : `LAG ${ingestLag()}s`}</b>
+            <b title="Time since the last actually received article">
+              {arrivalAgeLabel()}
+            </b>
           </span>
           <span>
             UTC <b>{utc()}</b>
@@ -2169,6 +2196,18 @@ export function App() {
             <h2>Live wire</h2>
             <button class="text-btn" aria-label="Hide live wire" onClick={() => setWireOpen(false)}>
               ×
+            </button>
+            <button
+              class="text-btn pause-btn"
+              aria-pressed={pausedByUser()}
+              title={
+                pausedByUser()
+                  ? "Resume inserting new articles at the top"
+                  : "Pause inserting new articles (ingestion continues)"
+              }
+              onClick={togglePause}
+            >
+              {pausedByUser() ? "Resume" : "Pause"}
             </button>
             <span class="rate" title="Articles in the last minute">
               <i>
@@ -2422,13 +2461,11 @@ export function App() {
         <div
           class="wrows"
           ref={scrollElement}
-          onMouseMove={() => setPausedByHover(true)}
-          onMouseLeave={() => setPausedByHover(false)}
           onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
           role="region"
           aria-label="Live article wire"
           data-paused={paused()}
-          data-hover={pausedByHover()}
+          data-pause={pausedByUser()}
           data-scroll={scrollTop()}
           data-wire={wireRows().length}
           data-display={displayRows().length}
@@ -2492,95 +2529,76 @@ export function App() {
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
                     >
-                      <Show
-                        when={display()?.kind === "article"}
-                        fallback={
+                      {(() => {
+                        const item = display();
+                        if (!item) return null;
+                        const row = item.item.row;
+                        const color = hexColor(row.category);
+                        const story = storyContext(row.storyId);
+                        const place = wirePlace(row, story?.place);
+                        const provenance = wireMetadataProvenance(row);
+                        const join = wireJoin(row, story);
+                        const isNew = freshKeys().has(item.item.key);
+                        const tooltip = [
+                          row.title,
+                          place.title,
+                          provenance.approx ? provenance.title : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        return (
                           <button
-                            class="wburst"
-                            onClick={() => {
-                              const item = display();
-                              if (item?.kind === "burst") expandBatch(item.key);
-                            }}
+                            class="wr-body"
+                            style={`--c:${color}`}
+                            onClick={() => selectArticle(item.item)}
+                            onMouseEnter={() => rowEnter(row.storyId)}
+                            onMouseLeave={rowLeave}
+                            title={tooltip}
+                            data-wire-at={wirePublishMs(row, item.item.receivedAt)}
+                            data-wire-key={item.item.key}
                           >
-                            +{" "}
-                            {display()?.kind === "burst"
-                              ? (display() as { count: number }).count
-                              : 0}{" "}
-                            more from the{" "}
-                            {display()?.kind === "burst"
-                              ? (display() as { source: string }).source
-                              : "batch"}{" "}
-                            batch
-                            {" · "}
-                            <span class="expand">expand</span>
-                          </button>
-                        }
-                      >
-                        {(() => {
-                          const item = display();
-                          if (item?.kind !== "article") return null;
-                          const row = item.item.row;
-                          const color = hexColor(row.category);
-                          const story = storyContext(row.storyId);
-                          const place = wirePlace(row, story?.place);
-                          const provenance = wireMetadataProvenance(row);
-                          const join = wireJoin(row, story);
-                          const tooltip = [
-                            row.title,
-                            place.title,
-                            provenance.approx ? provenance.title : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" · ");
-                          return (
-                            <button
-                              class="wr-body"
-                              style={`--c:${color}`}
-                              onClick={() => selectArticle(item.item)}
-                              onMouseEnter={() => rowEnter(row.storyId)}
-                              onMouseLeave={rowLeave}
-                              title={tooltip}
-                              data-wire-at={wirePublishMs(row, item.item.receivedAt)}
-                              data-wire-key={item.item.key}
-                            >
-                              <time>{wireTime(row, item.item.receivedAt)}</time>
-                              <span class="dot" />
-                              <span class="h">
-                                <span class="hl">
-                                  <span class="ws-line">
-                                    <span class="ws">{wireSourceName(row)}</span>
-                                    <Show when={provenance.approx}>
-                                      <span class="approx" aria-hidden="true">
-                                        ≈ approx
-                                      </span>
-                                    </Show>
-                                  </span>
-                                  <span class="title">{row.title || "Untitled article"}</span>
+                            <time>{wireTime(row, item.item.receivedAt)}</time>
+                            <span class="dot" />
+                            <span class="h">
+                              <span class="hl">
+                                <span class="ws-line">
+                                  <span class="ws">{wireSourceName(row)}</span>
+                                  <Show when={isNew}>
+                                    <span class="new-badge" aria-hidden="true">
+                                      New
+                                    </span>
+                                  </Show>
+                                  <Show when={provenance.approx}>
+                                    <span class="approx" aria-hidden="true">
+                                      ≈ approx
+                                    </span>
+                                  </Show>
                                 </span>
-                                <Show when={join}>
-                                  <span class="join">{join}</span>
-                                </Show>
+                                <span class="title">{row.title || "Untitled article"}</span>
                               </span>
-                              <span
-                                class={`pl ${place.global ? "global" : ""}`}
-                                data-place={place.global ? "global" : place.text}
-                              >
-                                <span class="pl-name">{place.text}</span>
-                                <Show when={prompts().length > 0 && activeScore(row) > 0}>
-                                  <span
-                                    class="match-score"
-                                    title={
-                                      isApproxMatch(row) ? "Approximate match" : "Prompt match"
-                                    }
-                                  >
-                                    {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
-                                  </span>
-                                </Show>
-                              </span>
-                            </button>
-                          );
-                        })()}
-                      </Show>
+                              <Show when={join}>
+                                <span class="join">{join}</span>
+                              </Show>
+                            </span>
+                            <span
+                              class={`pl ${place.global ? "global" : ""}`}
+                              data-place={place.global ? "global" : place.text}
+                            >
+                              <span class="pl-name">{place.text}</span>
+                              <Show when={prompts().length > 0 && activeScore(row) > 0}>
+                                <span
+                                  class="match-score"
+                                  title={
+                                    isApproxMatch(row) ? "Approximate match" : "Prompt match"
+                                  }
+                                >
+                                  {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
+                                </span>
+                              </Show>
+                            </span>
+                          </button>
+                        );
+                      })()}
                     </div>
                   );
                 }}
@@ -2588,14 +2606,18 @@ export function App() {
             </div>
           </Show>
           <Show when={paused() && pendingNew() > 0}>
-            <button class="paused-pill" onClick={resumeAndFlush}>
-              <span>Paused while you read</span>
-              <b>↓ {pendingNew()} new</b>
+            <button class="paused-pill" onClick={backToLatest}>
+              <span>
+                {wireOverflow()
+                  ? "1000+ new articles"
+                  : `${pendingNew()} new article${pendingNew() === 1 ? "" : "s"}`}
+              </span>
+              <b>Back to latest</b>
             </button>
           </Show>
         </div>
         <div class="wfoot">
-          <span class="cap desktop-only">Hover pauses · ↑ ↓ to select</span>
+          <span class="cap desktop-only">Scroll holds your place · ↑ ↓ to select</span>
           <span class="cap">{lastSeq() > 0 ? `seq ${lastSeq()}` : "newest first"}</span>
         </div>
         <Show when={mobileTab() !== "wire"}>

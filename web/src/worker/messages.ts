@@ -33,6 +33,8 @@ export type WorkerStatus = {
   lastSeq: number;
   /** Unix seconds of the newest wire row the worker has seen. */
   lastWireAt: number | null;
+  /** Wall-clock ms of the last actual live wire receipt (not publication). */
+  lastArrivalAt?: number | null;
   reconnectInMs: number | null;
   health: SourceHealth;
   error?: string;

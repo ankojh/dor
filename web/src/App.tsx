@@ -17,7 +17,7 @@ import type { LiveStory, StorySummary } from "./globe/live-data";
 import { categoryColor, categoryLabel } from "./globe/encoding";
 import { connectionLabel, connectionStatusCopy } from "./live/connection";
 import { mergeWireRow } from "./live/wire";
-import { arrivalBars, arrivalRate } from "./live/wire-arrivals";
+import { arrivalBars, arrivalRate, RECENT_IDENTITY_LIMIT } from "./live/wire-arrivals";
 import { matchesSourceFilter, sourceFilterIds } from "./live/source-names";
 import { nextTabStop } from "./ui/focus";
 import { channelLabel } from "./ui/labels";
@@ -551,16 +551,17 @@ export function App() {
   );
   const pendingWire: WireItem[] = [];
   const alertInbox = new AlertInbox();
-  const seen = new Set<string>();
-  // Bounded identity: the oldest ids are forgotten past 1000, so a very long
-  // session cannot grow this set without bound. A forgotten id that is later
+  // Bounded recent identity, separate from the 1000-row display/pending caps.
+  // Persists across init/resync/reconnect in the same session so a replayed or
+  // updated known id is never re-New'd. A forgotten id that is later
   // redelivered is treated as a fresh arrival again (documented tradeoff).
-  const rememberSeen = (key: string): void => {
-    seen.add(key);
-    while (seen.size > 1000) {
-      const oldest = seen.values().next().value;
+  const recentIds = new Set<string>();
+  const rememberIdentity = (key: string): void => {
+    recentIds.add(key);
+    while (recentIds.size > RECENT_IDENTITY_LIMIT) {
+      const oldest = recentIds.values().next().value;
       if (oldest === undefined) break;
-      seen.delete(oldest);
+      recentIds.delete(oldest);
     }
   };
   const briefs = new BriefLoader(
@@ -874,11 +875,12 @@ export function App() {
     for (const row of rows) {
       const key = articleKey(row);
       // A negative timestamp is the forward-only suppression tombstone emitted
-      // by the publisher. Delete the row locally instead of rendering it.
+      // by the publisher. Delete the row locally instead of rendering it, but
+      // keep its identity so a later redelivery cannot resurrect the ghost.
       if (Number(row.at) < 0) {
         const pendingIndex = pendingWire.findIndex((item) => item.key === key);
         if (pendingIndex >= 0) pendingWire.splice(pendingIndex, 1);
-        seen.delete(key);
+        rememberIdentity(key);
         removals.push(key);
         continue;
       }
@@ -898,17 +900,40 @@ export function App() {
         };
         continue;
       }
-      if (seen.has(key)) {
+      if (hydrated) {
+        // Snapshot history: repopulate even when the id is already known, but
+        // never count it as a live arrival and never mark it New.
+        rememberIdentity(key);
+        pendingWire.push({
+          row,
+          key,
+          receivedAt: Date.now(),
+          ordinal: nextOrdinal++,
+          hydrated: true,
+        });
+        // History repopulation is bounded by the same pending cap, but a held
+        // backlog overflowing here is not a "N new articles" overflow.
+        while (pendingWire.length > 1000) pendingWire.shift();
+        continue;
+      }
+      if (recentIds.has(key)) {
+        // Known id (metadata update, replay, or history outside the visible
+        // ring): merge in place, never counted again, never re-New'd.
         updates.push({ key, row });
         continue;
       }
-      rememberSeen(key);
-      pendingWire.push({ row, key, receivedAt: Date.now(), ordinal: nextOrdinal++, hydrated });
+      rememberIdentity(key);
+      pendingWire.push({
+        row,
+        key,
+        receivedAt: Date.now(),
+        ordinal: nextOrdinal++,
+        hydrated: false,
+      });
       if (pendingWire.length > 1000) {
-        const removed = pendingWire.shift();
-        if (removed) seen.delete(removed.key);
-        // Honest overflow: the pending buffer evicted at least one row while
-        // the reader held the list, so the count can no longer be exact.
+        pendingWire.shift();
+        // Honest overflow: the pending buffer evicted a held row, so the count
+        // can no longer be exact. Identity is separate and stays intact.
         setWireOverflow(true);
       }
       added++;
@@ -928,12 +953,13 @@ export function App() {
         }),
       );
     }
-    if (added === 0) return;
-    if (paused()) {
+    if (added > 0 && paused()) {
       setPendingNew((count) => count + added);
-      return;
+    } else if (!paused() && pendingWire.length > 0) {
+      // Flush live arrivals and snapshot hydration alike; only live arrivals
+      // feed the pendingNew counter above.
+      scheduleFlush();
     }
-    scheduleFlush();
   };
 
   // Mark a freshly received live article "New" for 8 s. Snapshot hydration,
@@ -979,9 +1005,8 @@ export function App() {
       // source dateline can carry a wrong timezone, so arrival order is the
       // only stable signal for what is "newest".
       const all = sortArrivals([...batch, ...previous]);
-      const kept = all.slice(0, 1000);
-      for (const item of all.slice(1000)) seen.delete(item.key);
-      return kept;
+      // Cap the visible ring only; recent identity is separate and untouched.
+      return all.slice(0, 1000);
     });
     markNew(batch.filter((item) => !item.hydrated).map((item) => item.key));
     setPendingNew(0);
@@ -1483,7 +1508,8 @@ export function App() {
         applyStatus(message);
         break;
       case "init":
-        seen.clear();
+        // Recent identity persists across a same-session reconnect: replayed
+        // known ids must not become New again. Only the display is cleared.
         pendingWire.length = 0;
         newExpiry.clear();
         setFreshKeys(new Set<string>());
@@ -1510,7 +1536,7 @@ export function App() {
         workerFrameReady = true;
         break;
       case "resync":
-        seen.clear();
+        // Recent identity persists through resync too; only the display clears.
         pendingWire.length = 0;
         newExpiry.clear();
         setFreshKeys(new Set<string>());
@@ -1528,7 +1554,7 @@ export function App() {
       (window as unknown as { __dorApp?: unknown }).__dorApp = {
         get bounds() {
           return {
-            seen: seen.size,
+            seen: recentIds.size,
             visible: wireRows().length,
             pending: pendingWire.length,
             brief: briefs.size,

@@ -115,7 +115,6 @@ export class LiveState {
     this.storyDims.clear();
     this.linkDims.clear();
     this.lastWireAt = null;
-    this.lastArrivalAt = null;
     this.promptMatches.clear();
     this.retainedMatches.clear();
     this.pendingMatches.clear();
@@ -203,8 +202,11 @@ export class LiveState {
           this.remember(next);
           break;
         }
-        this.arrivals.accept(rowKey(next), Date.now(), false);
-        this.lastArrivalAt = Date.now();
+        const arrived = this.arrivals.accept(rowKey(next), Date.now(), false);
+        // Advance the arrival clock only for a first-seen live receipt; a
+        // metadata update, replay or known-history redelivery must not refresh
+        // "arrival Ns ago".
+        if (arrived) this.lastArrivalAt = Date.now();
         const row = this.remember(next);
         this.rippleRows.set(rowKey(row), row);
         while (this.rippleRows.size > WIRE_LIMIT)

@@ -5,6 +5,7 @@
  */
 import type { WireRow } from "../gen/dor/v1/dor_pb";
 import { displaySourceName } from "./source-names";
+import { localTime } from "../display-time";
 
 /** Wire rows keep their publish time and the moment they entered this client. */
 export type WireItemLike = {
@@ -94,9 +95,9 @@ export function rollingMinuteBars(items: readonly WireItemLike[], nowMs: number)
   return buckets.map((value) => Math.max(12, Math.round((value / max) * 100)));
 }
 
-/** UTC clock, HH:MM:SS, from the effective (never future) publish time. */
-export function wireTime(row: WireRow, receivedAt: number): string {
-  return new Date(wirePublishMs(row, receivedAt)).toISOString().slice(11, 19);
+/** Local publication clock, including a date for rows from another local day. */
+export function wireTime(row: WireRow, receivedAt: number, nowMs = Date.now()): string {
+  return localTime(wirePublishMs(row, receivedAt), nowMs);
 }
 
 const REGION_NAMES =

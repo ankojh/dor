@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WireRow } from "../gen/dor/v1/dor_pb";
+import { localTime } from "../display-time";
 import { displaySourceName, matchesSourceFilter, sourceFilterIds } from "./source-names";
 import {
   RATE_WINDOW_MS,
@@ -126,19 +127,18 @@ describe("sortWireItems with the deterministic 124-row fixture", () => {
     }
   });
 
-  it("clamps future timestamps so wireTime never runs ahead of arrival", () => {
+  it("clamps future timestamps before formatting the local clock", () => {
     const items = deterministicFixture(99);
-    const receivedClock = new Date(NOW).toISOString().slice(11, 19);
+    const receivedClock = localTime(NOW, NOW);
     const future = items.filter((item) => Number(item.row.at) > NOW_SEC);
     expect(future).toHaveLength(4);
 
     for (const item of items) {
       expect(wirePublishMs(item.row, item.receivedAt)).toBeLessThanOrEqual(item.receivedAt);
-      expect(wireTime(item.row, item.receivedAt) <= receivedClock).toBe(true);
     }
     for (const item of future) {
       expect(wirePublishMs(item.row, item.receivedAt)).toBe(NOW);
-      expect(wireTime(item.row, item.receivedAt)).toBe(receivedClock);
+      expect(wireTime(item.row, item.receivedAt, NOW)).toBe(receivedClock);
     }
   });
 });
@@ -245,11 +245,10 @@ describe("future timestamps", () => {
 
     expect(rollingMinuteRate(future, NOW)).toBe(0);
 
-    const receivedClock = new Date(NOW).toISOString().slice(11, 19);
+    const receivedClock = localTime(NOW, NOW);
     for (const item of future) {
       expect(wirePublishMs(item.row, item.receivedAt)).toBe(NOW);
-      expect(wireTime(item.row, item.receivedAt)).toBe(receivedClock);
-      expect(wireTime(item.row, item.receivedAt) <= receivedClock).toBe(true);
+      expect(wireTime(item.row, item.receivedAt, NOW)).toBe(receivedClock);
     }
   });
 });
@@ -259,14 +258,14 @@ describe("wirePublishMs server clamp fallback", () => {
     const receivedAt = Date.UTC(2026, 10, 22, 14, 5, 0);
     const at = Math.floor(Date.UTC(2026, 10, 22, 14, 0, 0) / 1000);
     expect(wirePublishMs(makeRow({ at }), receivedAt)).toBe(Date.UTC(2026, 10, 22, 14, 0, 0));
-    expect(wireTime(makeRow({ at }), receivedAt)).toBe("14:00:00");
+    expect(wireTime(makeRow({ at }), receivedAt, receivedAt)).toBe(localTime(at * 1000, receivedAt));
   });
 
   it("clamps a future source clock to the arrival time as a backstop", () => {
     const receivedAt = Date.UTC(2026, 10, 22, 14, 5, 0);
     const at = Math.floor(Date.UTC(2026, 10, 22, 14, 50, 0) / 1000);
     expect(wirePublishMs(makeRow({ at }), receivedAt)).toBe(receivedAt);
-    expect(wireTime(makeRow({ at }), receivedAt)).toBe("14:05:00");
+    expect(wireTime(makeRow({ at }), receivedAt, receivedAt)).toBe(localTime(receivedAt, receivedAt));
   });
 });
 

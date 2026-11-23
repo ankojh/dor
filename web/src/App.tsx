@@ -22,6 +22,13 @@ import { arrivalBars, arrivalRate, RECENT_IDENTITY_LIMIT } from "./live/wire-arr
 import { matchesSourceFilter, sourceFilterIds } from "./live/source-names";
 import { nextTabStop } from "./ui/focus";
 import { channelLabel } from "./ui/labels";
+import {
+  localClock,
+  localTime,
+  localDateTime,
+  localZone,
+  refreshDisplayTimeEnvironment,
+} from "./display-time";
 import { groupLinksByStrength } from "./ui/links";
 import { nextSearchIndex } from "./ui/search";
 import { sheetSwipeDirection } from "./ui/sheet-gesture";
@@ -94,10 +101,6 @@ type DisplayRow = { kind: "article"; key: string; item: WireItem };
 /** Live arrivals keep their New text-and-background treatment this long. */
 const NEW_TREATMENT_MS = 8_000;
 
-function clockText(ms: number): string {
-  return new Date(ms).toISOString().slice(11, 19);
-}
-
 function hexColor(category: number): string {
   const rgb = categoryColor(category);
   return `#${rgb.map((value) => value.toString(16).padStart(2, "0")).join("")}`;
@@ -120,8 +123,13 @@ function healthClass(health: SourceHealth): string {
   return health.ok ? "ok" : "bad";
 }
 
+/** HTTP history uses ISO; live alert history uses Unix seconds. Display only. */
+function alertFiredMs(value: AlertHitRecord["fired_at"]): number {
+  return typeof value === "string" ? Date.parse(value) : value * 1000;
+}
+
 function relativeTime(unixSeconds: number, nowMs: number): string {
-  if (!unixSeconds) return "—";
+  if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) return "—";
   const delta = Math.max(0, Math.floor(nowMs / 1000 - unixSeconds));
   if (delta < 60) return `${delta}s ago`;
   if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
@@ -614,7 +622,24 @@ export function App() {
     if (at === null || at <= 0) return "no arrival yet";
     return `arrival ${relativeTime(Math.floor(at / 1000), now())}`;
   });
-  const utc = createMemo(() => clockText(now()));
+  const [timeEnvironment, setTimeEnvironment] = createSignal(0);
+  // These wrappers make cached Intl output reactive after an OS locale/zone change.
+  const displayTime = (ms: number): string => {
+    timeEnvironment();
+    return localTime(ms, now());
+  };
+  const displayDateTime = (ms: number): string => {
+    timeEnvironment();
+    return localDateTime(ms);
+  };
+  const displayWireTime = (row: WireRow, receivedAt: number): string => {
+    timeEnvironment();
+    return wireTime(row, receivedAt, now());
+  };
+  const clock = createMemo(() => {
+    timeEnvironment();
+    return { text: localClock(now()), zone: localZone(now()) };
+  });
   const storyCount = createMemo(() => globe().storyCount);
   const linkCount = createMemo(() => globe().linkCount);
   const topStories = createMemo(() => globe().topStories.slice(0, 6));
@@ -841,7 +866,7 @@ export function App() {
           left: 4 + ((at - start) / span) * 92,
           label:
             story.storyId === details.storyId ? "first seen" : `→ ${compactPlaceName(story.place)}`,
-          title: `${story.title} · ${clockText(at * 1000)} UTC`,
+          title: `${story.title} · ${displayDateTime(at * 1000)}`,
           color: hexColor(story.category),
           showLabel: index === 0,
         };
@@ -862,7 +887,7 @@ export function App() {
     if (!details) return "first seen";
     const firstSeen = details.thread.map((story) => story.firstSeen).filter((at) => at > 0);
     if (!firstSeen.length) return "first seen";
-    return `${clockText(Math.min(...firstSeen) * 1000).slice(0, 5)} first seen`;
+    return `${displayTime(Math.min(...firstSeen) * 1000)} first seen`;
   });
   const distanceRows = createMemo(() => {
     const seen = new Set<string>();
@@ -1724,6 +1749,17 @@ export function App() {
       }
     });
 
+    const refreshTime = (): void => {
+      if (refreshDisplayTimeEnvironment()) setTimeEnvironment((version) => version + 1);
+      setNow(Date.now());
+    };
+    const onTimeVisibility = (): void => {
+      if (document.visibilityState === "visible") refreshTime();
+    };
+    refreshTime();
+    window.addEventListener("focus", refreshTime);
+    window.addEventListener("languagechange", refreshTime);
+    document.addEventListener("visibilitychange", onTimeVisibility);
     clockTimer = setInterval(() => setNow(Date.now()), 1000);
 
     const onKey = (event: KeyboardEvent): void => {
@@ -1784,6 +1820,9 @@ export function App() {
     window.addEventListener("keydown", onKey);
     onCleanup(() => {
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("focus", refreshTime);
+      window.removeEventListener("languagechange", refreshTime);
+      document.removeEventListener("visibilitychange", onTimeVisibility);
       disposed = true;
       loadAbort.abort();
       if (workerFrameHandle !== null) cancelAnimationFrame(workerFrameHandle);
@@ -2115,13 +2154,19 @@ export function App() {
                     onFocus={() => setSearchActive(index())}
                     onMouseEnter={() => setSearchActive(index())}
                     onClick={() => activateSearchOption(index())}
+                    title={`Updated ${displayDateTime(Number(result.story.updatedAt) * 1000)}`}
                   >
                     <span class="dot" style={`--c:${hexColor(result.category)}`} />
                     <span class="h">
                       <b>{result.story.title}</b>
                       <small>
                         {categoryLabel(result.category)} · {result.place} ·{" "}
-                        {result.story.sourceCount} sources
+                        {result.story.sourceCount} sources · updated{" "}
+                        <time
+                          aria-label={`Updated ${displayDateTime(Number(result.story.updatedAt) * 1000)}`}
+                        >
+                          {displayTime(Number(result.story.updatedAt) * 1000)}
+                        </time>
                       </small>
                     </span>
                   </button>
@@ -2198,8 +2243,12 @@ export function App() {
               {arrivalAgeLabel()}
             </b>
           </span>
-          <span>
-            UTC <b>{utc()}</b>
+          <span
+            tabindex="0"
+            title={displayDateTime(now())}
+            aria-label={`Local time: ${displayDateTime(now())}`}
+          >
+            Local {clock().zone} <b>{clock().text}</b>
           </span>
           <button
             class="ibtn bell"
@@ -2611,7 +2660,12 @@ export function App() {
                             data-wire-key={item.item.key}
                           >
                             <button class="wr-select" onClick={() => selectArticle(item.item)}>
-                              <time>{wireTime(row, item.item.receivedAt)}</time>
+                              <time
+                                title={displayDateTime(wirePublishMs(row, item.item.receivedAt))}
+                                aria-label={`Published ${displayDateTime(wirePublishMs(row, item.item.receivedAt))}`}
+                              >
+                                {displayWireTime(row, item.item.receivedAt)}
+                              </time>
                               <span class="dot" />
                               <span class="h">
                                 <span class="hl">
@@ -3215,13 +3269,25 @@ export function App() {
                 <h1>{storyText()?.title || details().story.title}</h1>
                 <div class="facts">
                   <span>
-                    first seen <b>{relativeTime(Number(details().story.firstSeen), now())}</b>
+                    first seen{" "}
+                    <time
+                      title={displayDateTime(Number(details().story.firstSeen) * 1000)}
+                      aria-label={`First seen ${displayDateTime(Number(details().story.firstSeen) * 1000)}`}
+                    >
+                      <b>{relativeTime(Number(details().story.firstSeen), now())}</b>
+                    </time>
                   </span>
                   <span>
                     <b>{details().hud.story.sources}</b> sources
                   </span>
                   <span>
-                    updated <b>{relativeTime(Number(details().story.updatedAt), now())}</b>
+                    updated{" "}
+                    <time
+                      title={displayDateTime(Number(details().story.updatedAt) * 1000)}
+                      aria-label={`Updated ${displayDateTime(Number(details().story.updatedAt) * 1000)}`}
+                    >
+                      <b>{relativeTime(Number(details().story.updatedAt), now())}</b>
+                    </time>
                   </span>
                 </div>
               </div>
@@ -3326,9 +3392,13 @@ export function App() {
                           >
                             <span class="src-name">{article.source_name || article.source_id}</span>
                             <span class="src-title">{article.title}</span>
-                            <span class="src-time">
-                              {relativeTime(article.published_at, now())}
-                            </span>
+                            <time
+                              class="src-time"
+                              title={displayDateTime(article.published_at * 1000)}
+                              aria-label={`Published ${displayDateTime(article.published_at * 1000)}`}
+                            >
+                              {displayTime(article.published_at * 1000)}
+                            </time>
                           </a>
                         )}
                       </For>
@@ -3443,6 +3513,12 @@ export function App() {
                 <b>{focus()!.hud.links.length}</b> links
               </span>
               <span>{focus()!.hud.story.place}</span>
+              <time
+                title={displayDateTime(Number(focus()!.story.firstSeen) * 1000)}
+                aria-label={`First seen ${displayDateTime(Number(focus()!.story.firstSeen) * 1000)}`}
+              >
+                First seen {displayTime(Number(focus()!.story.firstSeen) * 1000)}
+              </time>
             </div>
             <Show
               when={storyText()?.available}
@@ -3637,10 +3713,16 @@ export function App() {
                       <div class="alert-hits">
                         <For each={alertHits()[alert.id]}>
                           {(hit) => (
-                            <button onClick={() => liveGlobe?.focusStoryId(hit.story_id)}>
+                            <button
+                              onClick={() => liveGlobe?.focusStoryId(hit.story_id)}
+                              title={`Alert fired ${displayDateTime(alertFiredMs(hit.fired_at))}`}
+                            >
                               {hit.level === "escalated" ? "↑ " : ""}
                               {hit.title}
-                              {approximateLabel(hit.approx)}
+                              {approximateLabel(hit.approx)} ·{" "}
+                              <time aria-label={`Alert fired ${displayDateTime(alertFiredMs(hit.fired_at))}`}>
+                                {displayTime(alertFiredMs(hit.fired_at))}
+                              </time>
                             </button>
                           )}
                         </For>
@@ -3710,6 +3792,13 @@ export function App() {
                   {approximateLabel(toast.approx)}
                 </span>
                 <b>{toast.title}</b>
+                <time
+                  class="cap"
+                  title={displayDateTime(toast.firedAt * 1000)}
+                  aria-label={`Alert fired ${displayDateTime(toast.firedAt * 1000)}`}
+                >
+                  {displayTime(toast.firedAt * 1000)}
+                </time>
                 <div class="toast-actions">
                   <button
                     class="chip primary"
@@ -3789,7 +3878,7 @@ export function App() {
             </div>
           </div>
           <div class="ticks">
-            <span>{threadStartLabel()}</span>
+            <span title={focusTimeline()[0]?.title}>{threadStartLabel()}</span>
             <span>linked stories at their last update</span>
             <span>now</span>
           </div>

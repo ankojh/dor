@@ -753,6 +753,8 @@ select:focus-visible,
   font-size: 13px;
 }
 .wr time {
+  white-space: normal;
+  line-height: 1.25;
   font-family: var(--mono);
   font-size: 10px;
   color: var(--text-3);
@@ -1450,7 +1452,7 @@ body {
 .wr-select {
   min-width: 0;
   display: grid;
-  grid-template-columns: 58px 8px minmax(0, 1fr);
+  grid-template-columns: 76px 8px minmax(0, 1fr);
   gap: 9px;
   align-items: center;
   padding: 0;
@@ -1851,7 +1853,7 @@ body {
     padding: 7px 12px;
   }
   .app3 > .wire .wr-select {
-    grid-template-columns: 50px 7px minmax(0, 1fr);
+    grid-template-columns: 68px 7px minmax(0, 1fr);
   }
   .app3 > .wire .wr-body .pl {
     max-width: 92px;

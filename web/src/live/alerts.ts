@@ -9,7 +9,8 @@ export type AlertHitRecord = {
   alert_id: string;
   story_id: string;
   level: string;
-  fired_at: number;
+  /** HTTP history uses RFC3339; client history retains protobuf Unix seconds. */
+  fired_at: string | number;
   title: string;
   prompt: string;
   /** New HTTP responses use decimal strings; old responses may omit it or use safe numbers. */

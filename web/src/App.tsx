@@ -17,6 +17,7 @@ import type { LiveStory, StorySummary } from "./globe/live-data";
 import { categoryColor, categoryLabel } from "./globe/encoding";
 import { connectionLabel, connectionStatusCopy } from "./live/connection";
 import { mergeWireRow } from "./live/wire";
+import { wireLocation } from "./live/wire-location";
 import { arrivalBars, arrivalRate, RECENT_IDENTITY_LIMIT } from "./live/wire-arrivals";
 import { matchesSourceFilter, sourceFilterIds } from "./live/source-names";
 import { nextTabStop } from "./ui/focus";
@@ -442,10 +443,16 @@ export function App() {
   const [pendingNew, setPendingNew] = createSignal(0);
   // Live story titles and source counts for wire join lines. A version signal
   // makes the map reactive without copying thousands of entries per patch.
-  const storyContexts = new Map<string, WireStoryContext>();
+  type LocatedWireStory = WireStoryContext & {
+    index: number;
+    location: { lng: number; lat: number };
+  };
+  const storyContexts = new Map<string, LocatedWireStory>();
+  const storyContextSlots = new Map<number, string>();
   const [storyContextVersion, setStoryContextVersion] = createSignal(0);
   const setStoryContexts = (summaries: LiveStory[]): void => {
     storyContexts.clear();
+    storyContextSlots.clear();
     rememberStoryContexts(summaries);
   };
   const rememberStoryContexts = (summaries: LiveStory[]): void => {
@@ -460,20 +467,32 @@ export function App() {
       if (
         previous?.title === title &&
         previous.sourceCount === sourceCount &&
-        previous.place === place
+        previous.place === place &&
+        previous.index === entry.index &&
+        previous.location.lng === entry.lng &&
+        previous.location.lat === entry.lat
       ) {
         continue;
       }
-      storyContexts.set(id, { title, sourceCount, place });
+      const oldId = storyContextSlots.get(entry.index);
+      if (oldId && oldId !== id) storyContexts.delete(oldId);
+      storyContextSlots.set(entry.index, id);
+      storyContexts.set(id, {
+        title, sourceCount, place, index: entry.index,
+        location: { lng: entry.lng, lat: entry.lat },
+      });
       changed = true;
       if (storyContexts.size > 6000) {
         const oldest = storyContexts.keys().next().value;
-        if (oldest !== undefined) storyContexts.delete(oldest);
+        if (oldest !== undefined) {
+          storyContextSlots.delete(storyContexts.get(oldest)!.index);
+          storyContexts.delete(oldest);
+        }
       }
     }
     if (changed) setStoryContextVersion((version) => version + 1);
   };
-  const storyContext = (storyId: string): WireStoryContext | undefined => {
+  const storyContext = (storyId: string): LocatedWireStory | undefined => {
     storyContextVersion();
     return storyId ? storyContexts.get(storyId) : undefined;
   };
@@ -1527,6 +1546,14 @@ export function App() {
         setWireArrivals(message.wireArrivals ?? []);
         workerBounds = message.bounds;
         setLastSeq(message.seq);
+        for (const op of message.stories) if (op.op === "remove") {
+          const id = storyContextSlots.get(op.index);
+          if (id) {
+            storyContexts.delete(id);
+            storyContextSlots.delete(op.index);
+            setStoryContextVersion((version) => version + 1);
+          }
+        }
         rememberStoryContexts(message.summaries);
         liveGlobe?.queuePatch(message);
         for (const hit of message.alerts) handleAlertHit(hit);
@@ -2561,6 +2588,7 @@ export function App() {
                         const row = item.item.row;
                         const color = hexColor(row.category);
                         const story = storyContext(row.storyId);
+                        const location = wireLocation(row) ?? story?.location;
                         const place = wirePlace(row, story?.place);
                         const provenance = wireMetadataProvenance(row);
                         const join = wireJoin(row, story);
@@ -2573,39 +2601,40 @@ export function App() {
                           .filter(Boolean)
                           .join(" · ");
                         return (
-                          <button
+                          <div
                             class="wr-body"
                             style={`--c:${color}`}
-                            onClick={() => selectArticle(item.item)}
                             onMouseEnter={() => rowEnter(row.storyId)}
                             onMouseLeave={rowLeave}
                             title={tooltip}
                             data-wire-at={wirePublishMs(row, item.item.receivedAt)}
                             data-wire-key={item.item.key}
                           >
-                            <time>{wireTime(row, item.item.receivedAt)}</time>
-                            <span class="dot" />
-                            <span class="h">
-                              <span class="hl">
-                                <span class="ws-line">
-                                  <span class="ws">{wireSourceName(row)}</span>
-                                  <Show when={isNew}>
-                                    <span class="new-badge" aria-hidden="true">
-                                      New
-                                    </span>
-                                  </Show>
-                                  <Show when={provenance.approx}>
-                                    <span class="approx" aria-hidden="true">
-                                      ≈ approx
-                                    </span>
-                                  </Show>
+                            <button class="wr-select" onClick={() => selectArticle(item.item)}>
+                              <time>{wireTime(row, item.item.receivedAt)}</time>
+                              <span class="dot" />
+                              <span class="h">
+                                <span class="hl">
+                                  <span class="ws-line">
+                                    <span class="ws">{wireSourceName(row)}</span>
+                                    <Show when={isNew}>
+                                      <span class="new-badge" aria-hidden="true">
+                                        New
+                                      </span>
+                                    </Show>
+                                    <Show when={provenance.approx}>
+                                      <span class="approx" aria-hidden="true">
+                                        ≈ approx
+                                      </span>
+                                    </Show>
+                                  </span>
+                                  <span class="title">{row.title || "Untitled article"}</span>
                                 </span>
-                                <span class="title">{row.title || "Untitled article"}</span>
+                                <Show when={join}>
+                                  <span class="join">{join}</span>
+                                </Show>
                               </span>
-                              <Show when={join}>
-                                <span class="join">{join}</span>
-                              </Show>
-                            </span>
+                            </button>
                             <span
                               class={`pl ${place.global ? "global" : ""}`}
                               data-place={place.global ? "global" : place.text}
@@ -2621,8 +2650,20 @@ export function App() {
                                   {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
                                 </span>
                               </Show>
+                              <Show when={location}>
+                                <button
+                                  class="wr-globe"
+                                  disabled={!globe().ready}
+                                  onClick={() => {
+                                    if (location) liveGlobe?.setView([location.lng, location.lat], 5);
+                                  }}
+                                  title={`Show location of ${row.title || "article"} on globe`}
+                                >
+                                  Show on globe
+                                </button>
+                              </Show>
                             </span>
-                          </button>
+                          </div>
                         );
                       })()}
                     </div>

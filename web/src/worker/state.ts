@@ -10,8 +10,9 @@ import {
 } from "../globe/live-data";
 import { categoryColor, encodeArc } from "../globe/encoding";
 import { lngLatToMercator, splitMercator } from "../globe/mercator";
-import { RippleRingBuffer } from "../globe/ripples";
+import { RippleRingBuffer, type RippleSlotState } from "../globe/ripples";
 import { mergeWireRow } from "../live/wire";
+import { wireLocation } from "../live/wire-location";
 import { WireArrivals } from "../live/wire-arrivals";
 import type { AdjacencyArrays, FakeInit, StreamPatch } from "./fake/protocol";
 import type {
@@ -25,6 +26,7 @@ import type {
 } from "./messages";
 
 export const WIRE_LIMIT = 1000;
+const PLACEMENT_WAIT_MS = 60_000;
 /** Slot ids are uint16 throughout the GPU and focus protocol. Fail before wrapping. */
 export const MAX_SLOTS = 65536;
 
@@ -78,7 +80,13 @@ export class LiveState {
   private linkDims = new Map<number, number>();
   private dimmedStories = new Set<number>();
   private dimmedLinks = new Set<number>();
-  private rippleRows = new Map<string, WireRow>();
+  private pendingArrivals = new Map<string, { row: WireRow; receivedAt: number }>();
+  private rippleUpdates = new Map<number, RippleSlotState>();
+  private markerOwners = new Map<number, {
+    lng: number;
+    lat: number;
+    articles: Map<string, WireRow>;
+  }>();
   private readonly ripples = new RippleRingBuffer();
   private filters: WireFilters | null = null;
   private prompts: string[] = [];
@@ -107,7 +115,10 @@ export class LiveState {
     this.linkOps.clear();
     this.dirtyWire.clear();
     this.alerts = [];
-    this.rippleRows.clear();
+    this.pendingArrivals.clear();
+    this.rippleUpdates.clear();
+    this.markerOwners.clear();
+    this.ripples.clear();
     this.freeStories = [];
     this.freeLinks = [];
     this.dimmedStories.clear();
@@ -200,23 +211,84 @@ export class LiveState {
           // Suppression tombstone: publish the removal to the UI without
           // counting it as a new arrival or spawning a globe ripple.
           this.remember(next);
+          const key = rowKey(next);
+          this.arrivals.accept(key, Date.now(), true);
+          this.pendingArrivals.delete(key);
+          this.removeMarkers((articles) => articles.has(key));
           break;
         }
-        const arrived = this.arrivals.accept(rowKey(next), Date.now(), false);
+        const now = Date.now();
+        const key = rowKey(next);
+        const arrived = this.arrivals.accept(key, now, false);
         // Advance the arrival clock only for a first-seen live receipt; a
         // metadata update, replay or known-history redelivery must not refresh
         // "arrival Ns ago".
-        if (arrived) this.lastArrivalAt = Date.now();
-        const row = this.remember(next);
-        this.rippleRows.set(rowKey(row), row);
-        while (this.rippleRows.size > WIRE_LIMIT)
-          this.rippleRows.delete(this.rippleRows.keys().next().value!);
+        if (arrived) this.lastArrivalAt = now;
+        const pending = this.pendingArrivals.get(key);
+        const row = this.remember(pending ? mergeWireRow(pending.row, next) : next);
+        if (arrived) this.pendingArrivals.set(key, { row, receivedAt: now });
+        else if (pending) pending.row = row;
+        // Later metadata can attach an article-only marker to its story for
+        // expiry cleanup, without restarting its pulse or recent lifetime.
+        for (const marker of this.markerOwners.values())
+          if (marker.articles.has(key)) marker.articles.set(key, row);
+        while (this.pendingArrivals.size > WIRE_LIMIT)
+          this.pendingArrivals.delete(this.pendingArrivals.keys().next().value!);
+        this.resolveArrivals(now);
         break;
       }
       case "alert":
         this.alerts.push(delta.body.value);
         if (this.alerts.length > 1000) this.alerts.shift();
         break;
+    }
+  }
+
+  private removeMarkers(matches: (articles: Map<string, WireRow>) => boolean): void {
+    for (const [slot, marker] of this.markerOwners)
+      if (matches(marker.articles)) {
+        // A merged cell is one marker. Clear it conservatively if any of its
+        // articles is removed, rather than retaining suppressed geography.
+        this.rippleUpdates.set(slot, this.ripples.remove(slot));
+        this.markerOwners.delete(slot);
+      }
+  }
+
+  private resolveArrivals(now: number): void {
+    const nowSec = (now - this.epochMs) / 1000;
+    for (const slot of this.ripples.expire(nowSec)) {
+      this.rippleUpdates.set(slot.slot, slot);
+      this.markerOwners.delete(slot.slot);
+    }
+    for (const [key, pending] of this.pendingArrivals) {
+      if (now - pending.receivedAt >= PLACEMENT_WAIT_MS) {
+        this.pendingArrivals.delete(key);
+        continue;
+      }
+      const row = pending.row;
+      const story = this.stories.get(row.storyId);
+      const location = wireLocation(row) ?? (story ? storyLocation(story) : null);
+      if (!location) continue;
+      this.pendingArrivals.delete(key);
+      for (const slot of this.ripples.spawn({
+        ...location,
+        category: Math.max(0, Math.min(10, row.category)),
+        spawnAt: nowSec,
+        storyIndex: this.storySlots.get(row.storyId) ?? -1,
+      })) {
+        let marker = this.markerOwners.get(slot.slot);
+        if (!marker || marker.lng !== slot.lng || marker.lat !== slot.lat) {
+          marker = { lng: slot.lng, lat: slot.lat, articles: new Map() };
+          this.markerOwners.set(slot.slot, marker);
+        }
+        marker.articles.set(key, row);
+        // Ownership, like placement and display, is bounded even in a burst
+        // concentrated in a single cell. Clear rather than forget an owner.
+        if (marker.articles.size > WIRE_LIMIT) {
+          this.rippleUpdates.set(slot.slot, this.ripples.remove(slot.slot));
+          this.markerOwners.delete(slot.slot);
+        } else this.rippleUpdates.set(slot.slot, slot);
+      }
     }
   }
 
@@ -409,19 +481,30 @@ export class LiveState {
       for (const link of this.links.values())
         if (link.a === story.id || link.b === story.id) this.upsertLink(link, true);
     }
+    this.resolveArrivals(Date.now());
   }
 
   private removeStory(id: string): void {
     this.stories.delete(id);
     this.promptMatches.delete(id);
     this.retainedMatches.delete(id);
+    for (const [key, pending] of this.pendingArrivals)
+      if (pending.row.storyId === id) this.pendingArrivals.delete(key);
+    this.removeMarkers((articles) => [...articles.values()].some((row) => row.storyId === id));
     for (const [key, row] of this.pendingMatches)
       if (row.storyId === id) this.pendingMatches.delete(key);
     this.removeStorySlot(id);
   }
   private removeStorySlot(id: string): void {
+    this.removeMarkers((articles) => [...articles.values()].some((row) => row.storyId === id));
     const index = this.storySlots.get(id);
     if (index === undefined) return;
+    // A metadata correction may have reassigned an owner since spawn. Never
+    // leave a marker sampling this slot after it is freed/reused.
+    for (const slot of this.ripples.snapshot()) if (slot.storyIndex === index) {
+      this.rippleUpdates.set(slot.slot, this.ripples.remove(slot.slot));
+      this.markerOwners.delete(slot.slot);
+    }
     for (const [key, link] of this.links) if (link.a === id || link.b === id) this.removeLink(key);
     const old = this.entries[index]!;
     this.storyOps.set(index, {
@@ -678,9 +761,43 @@ export class LiveState {
         else this.dimmedLinks.delete(index);
       }
     }
+    // Article-only/mixed cells cannot read story match bytes. Re-encode their
+    // safe sentinel on filter/metadata changes, keeping the original clock.
+    for (const slot of this.ripples.active((Date.now() - this.epochMs) / 1000))
+      if (slot.storyIndex < 0) this.rippleUpdates.set(slot.slot, { ...slot });
+  }
+
+  private markerMatches(slot: RippleSlotState): boolean {
+    const marker = this.markerOwners.get(slot.slot);
+    if (!marker) return false;
+    const f = this.filters;
+    if (f && f.radiusKm > 0) {
+      const rad = Math.PI / 180;
+      const a = Math.sin((slot.lat - f.lat) * rad / 2) ** 2 +
+        Math.cos(slot.lat * rad) * Math.cos(f.lat * rad) *
+        Math.sin((slot.lng - f.lon) * rad / 2) ** 2;
+      if (2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a))) > f.radiusKm) return false;
+    }
+    return [...marker.articles.values()].some((row) => {
+      const story = this.stories.get(row.storyId);
+      if (this.prompts.length && !this.prompts.some((prompt) =>
+        (row.promptScores[prompt] ?? 0) >= 0.5 ||
+        this.promptMatches.get(row.storyId)?.has(prompt),
+      )) return false;
+      if (f?.categories.length && !f.categories.includes(row.category)) return false;
+      if (f && (story?.sourceCount ?? 1) < f.minSources) return false;
+      if (f?.regions.length) {
+        const places = [row.place, row.country, ...(story?.locations.map((p) => p.name) ?? [])];
+        if (!f.regions.some((region) => places.some((place) =>
+          place.toLowerCase().includes(region.toLowerCase()),
+        ))) return false;
+      }
+      return true;
+    });
   }
   flush(now = Date.now()): WorkerPatch | null {
     if (!this.init) return null;
+    this.resolveArrivals(now);
     if (
       !this.storyOps.size &&
       !this.dirtyStories.size &&
@@ -688,7 +805,8 @@ export class LiveState {
       !this.dirtyWire.size &&
       !this.storyDims.size &&
       !this.linkDims.size &&
-      !this.alerts.length
+      !this.alerts.length &&
+      !this.rippleUpdates.size
     )
       return null;
     this.refreshMatches();
@@ -705,22 +823,16 @@ export class LiveState {
     stream.sources = Uint16Array.from(changed, (i) => this.init.stories.sources[i]!);
     stream.heat = Float32Array.from(changed, (i) => this.init.stories.heat[i]!);
     stream.updatedAt = Float32Array.from(changed, (i) => this.init.stories.updatedAt[i]!);
-    for (const row of this.rippleRows.values()) {
-      const index = this.storySlots.get(row.storyId);
-      if (index === undefined || this.dimmedStories.has(index)) continue;
-      const entry = this.entries[index]!;
-      for (const slot of this.ripples.spawn({
-        lng: entry.lng,
-        lat: entry.lat,
-        category: entry.category,
-        spawnAt: (now - this.epochMs) / 1000,
-        storyIndex: index,
-      })) {
-        const [x, y] = lngLatToMercator(slot.lng, slot.lat);
-        const [hx, lx] = splitMercator(x),
-          [hy, ly] = splitMercator(y);
-        stream.ripples.push({ ...slot, mercHi: [hx, hy], mercLo: [lx, ly] });
-      }
+    for (const slot of this.rippleUpdates.values()) {
+      const [x, y] = lngLatToMercator(slot.lng, slot.lat);
+      const [hx, lx] = splitMercator(x),
+        [hy, ly] = splitMercator(y);
+      stream.ripples.push({
+        ...slot,
+        // -2 is a dimmed article/mixed cell; neither sentinel reads a texel.
+        storyIndex: slot.storyIndex < 0 && !this.markerMatches(slot) ? -2 : slot.storyIndex,
+        mercHi: [hx, hy], mercLo: [lx, ly],
+      });
     }
     const patch: WorkerPatch = {
       type: "patch",
@@ -753,7 +865,7 @@ export class LiveState {
     this.storyOps.clear();
     this.linkOps.clear();
     this.dirtyWire.clear();
-    this.rippleRows.clear();
+    this.rippleUpdates.clear();
     this.alerts = [];
     this.storyDims.clear();
     this.linkDims.clear();

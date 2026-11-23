@@ -7,6 +7,7 @@
  * needs.
  */
 import type { Link, Story } from "../gen/dor/v1/dor_pb";
+import { validCoordinates } from "../live/wire-location";
 
 import { categoryColor, encodeArc, type FocusState, FOCUS_AMBIENT } from "./encoding";
 import { greatCirclePoint, lngLatToMercator, splitMercator, type Vec2 } from "./mercator";
@@ -74,6 +75,7 @@ export function storyLocation(
 ): { lng: number; lat: number; place: string } | null {
   if (story.locations.length === 0) return null;
   const primary = story.locations[story.primary] ?? story.locations[0]!;
+  if (!validCoordinates(primary.lon, primary.lat)) return null;
   return { lng: primary.lon, lat: primary.lat, place: primary.name || "Unknown" };
 }
 

@@ -1,15 +1,15 @@
 /**
  * Fixed-capacity GPU ripple ring buffer.
  *
- * Twenty slots at most. New ripples overwrite the oldest slot; beyond the cap
- * a ripple that lands in the same coarse geocell as an active one merges into
- * that ripple (restarts its animation and raises its intensity) instead of
- * taking a slot. The shader animates each slot from its spawn time, so no
- * per-frame JavaScript loop over articles is needed.
+ * Twenty slots at most. Arrivals in the same geocell share a marker; a full
+ * buffer evicts the oldest marker (slot order breaks ties). The GPU derives
+ * pulse/halo age from the session epoch, never from a delayed render frame.
  */
 
 export const RIPPLE_CAPACITY = 20;
-export const RIPPLE_LIFETIME_SECONDS = 1.4;
+export const RIPPLE_PULSE_SECONDS = 3;
+/** Total recent-marker lifetime, with a static halo alongside the pulse. */
+export const RIPPLE_LIFETIME_SECONDS = 60;
 export const RIPPLE_FLASH_SECONDS = 0.35;
 /** Off-thread ripples stay visible but are heavily muted while focused. */
 export const RIPPLE_OFF_THREAD_DIM = 0.12;
@@ -22,7 +22,7 @@ export type RippleSpawn = {
   lng: number;
   lat: number;
   category: number;
-  /** Wall-clock seconds (Date.now() / 1000), shared with the shader. */
+  /** Seconds since the session epoch, shared with the shader. */
   spawnAt: number;
   /** 0..1; merged ripples are brighter. */
   intensity?: number;
@@ -65,34 +65,30 @@ export class RippleRingBuffer {
   /** Slots that changed for this spawn (usually exactly one). */
   spawn(ripple: RippleSpawn): RippleSlotState[] {
     const now = ripple.spawnAt;
-    const live = this.slots.filter((s) => now - s.spawnAt < RIPPLE_LIFETIME_SECONDS);
+    const live = this.active(now);
     const intensity = Math.min(1, Math.max(0.25, ripple.intensity ?? 0.5));
-
-    if (live.length >= this.capacity) {
-      const key = cellKey(ripple.lng, ripple.lat);
-      const merge = live.find((s) => cellKey(s.lng, s.lat) === key);
-      if (merge) {
-        merge.spawnAt = now;
-        merge.intensity = Math.min(1, merge.intensity + 0.25);
-        merge.category = ripple.category;
-        merge.storyIndex = ripple.storyIndex ?? merge.storyIndex;
-        return [merge];
-      }
-      // Never truncate a live ripple. A full buffer drops the new pulse; the
-      // worker rate-limits spawns so this is rare.
-      return [];
+    const key = cellKey(ripple.lng, ripple.lat);
+    const merge = live.find((s) => cellKey(s.lng, s.lat) === key);
+    if (merge) {
+      merge.spawnAt = now;
+      merge.intensity = Math.min(1, merge.intensity + 0.25);
+      merge.category = ripple.category;
+      // A mixed-story cell must not inherit an unrelated story's focus bytes.
+      if (merge.storyIndex !== (ripple.storyIndex ?? -1)) merge.storyIndex = -1;
+      return [{ ...merge }];
     }
 
     const free = this.slots.find((s) => now - s.spawnAt >= RIPPLE_LIFETIME_SECONDS);
-    const target = free;
-    if (!target) return [];
+    const target = free ?? this.slots.reduce((oldest, slot) =>
+      slot.spawnAt < oldest.spawnAt ? slot : oldest,
+    );
     target.lng = ripple.lng;
     target.lat = ripple.lat;
     target.category = ripple.category;
     target.spawnAt = now;
     target.intensity = intensity;
     target.storyIndex = ripple.storyIndex ?? -1;
-    return [target];
+    return [{ ...target }];
   }
 
   /** Snapshot for tests and for the initial GPU upload. */
@@ -101,7 +97,21 @@ export class RippleRingBuffer {
   }
 
   active(now: number): RippleSlotState[] {
-    return this.slots.filter((s) => now - s.spawnAt < RIPPLE_LIFETIME_SECONDS);
+    return this.slots.filter((s) => s.intensity > 0 && now >= s.spawnAt &&
+      now - s.spawnAt < RIPPLE_LIFETIME_SECONDS);
+  }
+
+  remove(index: number): RippleSlotState {
+    const slot = this.slots[index]!;
+    slot.spawnAt = Number.NEGATIVE_INFINITY;
+    slot.intensity = 0;
+    slot.storyIndex = -1;
+    return { ...slot };
+  }
+
+  expire(now: number): RippleSlotState[] {
+    return this.slots.filter((s) => s.intensity > 0 &&
+      now - s.spawnAt >= RIPPLE_LIFETIME_SECONDS).map((s) => this.remove(s.slot));
   }
 
   clear(): void {

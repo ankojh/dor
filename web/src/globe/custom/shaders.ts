@@ -40,6 +40,7 @@ import {
   RIPPLE_FLASH_ALPHA,
   RIPPLE_FLASH_SECONDS,
   RIPPLE_LIFETIME_SECONDS,
+  RIPPLE_PULSE_SECONDS,
   RIPPLE_OFF_THREAD_DIM,
 } from "../ripples";
 
@@ -67,6 +68,7 @@ export const GLSL_CONSTANTS = `#define DOR_FOCUS_FADE ${FOCUS_FADE_SECONDS.toFix
 #define DOR_PULSE_1 ${ARC_PULSE_1.toFixed(3)}
 #define DOR_PULSE_2 ${ARC_PULSE_2.toFixed(3)}
 #define DOR_RIPPLE_LIFE ${RIPPLE_LIFETIME_SECONDS.toFixed(3)}
+#define DOR_RIPPLE_PULSE ${RIPPLE_PULSE_SECONDS.toFixed(3)}
 #define DOR_RIPPLE_FLASH ${RIPPLE_FLASH_SECONDS.toFixed(3)}
 #define DOR_RIPPLE_DIM ${RIPPLE_OFF_THREAD_DIM.toFixed(3)}
 #define DOR_RIPPLE_FLASH_ALPHA ${RIPPLE_FLASH_ALPHA.toFixed(3)}
@@ -391,6 +393,7 @@ layout(location = 6) in float aStoryIndex;
 
 uniform vec3 uCategoryColors[11];
 uniform sampler2D uFocusTex;
+uniform float uReducedMotion;
 
 out vec2 vLocal;
 out float vRadius;
@@ -401,14 +404,15 @@ out vec3 vColor;
 
 void main() {
   float age = uTime - aSpawnAt;
-  if (age < 0.0 || age > DOR_RIPPLE_LIFE) {
+  if (aIntensity <= 0.0 || age < 0.0 || age >= DOR_RIPPLE_LIFE) {
     gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
     return;
   }
-  float k = clamp(age / DOR_RIPPLE_LIFE, 0.0, 1.0);
+  float k = clamp(age / DOR_RIPPLE_PULSE, 0.0, 1.0);
   float ease = 1.0 - pow(1.0 - k, 3.0);
-  float radius = 4.0 + ease * (22.0 + 10.0 * aIntensity);
-  float quad = radius + 5.0;
+  bool pulse = uReducedMotion < 0.5 && age < DOR_RIPPLE_PULSE;
+  float radius = pulse ? 4.0 + ease * (22.0 + 10.0 * aIntensity) : 12.0;
+  float quad = max(12.0, radius) + 5.0;
 
   vec4 clip = dorProject(aMercHi, aMercLo, 2.0);
   if (dorClipped(clip)) {
@@ -423,10 +427,12 @@ void main() {
   vAge = age;
   vIntensity = aIntensity;
   vDim = 1.0;
-  if (uHasFocus > 0.5) {
-    int story = max(0, int(aStoryIndex));
-    vec4 focus = texelFetch(uFocusTex, dorTexel(float(story), uStoryTexWidth), 0);
-    if (focus.x < 0.5) vDim = DOR_RIPPLE_DIM;
+  if (aStoryIndex >= 0.0) {
+    vec4 focus = texelFetch(uFocusTex, dorTexel(aStoryIndex, uStoryTexWidth), 0);
+    if (focus.w > 0.5 || (uHasFocus > 0.5 && focus.x < 0.5)) vDim = DOR_RIPPLE_DIM;
+  } else if (aStoryIndex < -1.5 || uHasFocus > 0.5) {
+    // Article-only and mixed-story cells have no safe story texel to sample.
+    vDim = DOR_RIPPLE_DIM;
   }
   vColor = uCategoryColors[int(aCategory)];
 }
@@ -443,15 +449,18 @@ in float vIntensity;
 in float vDim;
 in vec3 vColor;
 
+uniform float uReducedMotion;
 out vec4 outColor;
 
 void main() {
   float d = length(vLocal);
   float ring = 1.0 - smoothstep(0.7, 1.8, abs(d - vRadius));
-  float k = clamp(vAge / DOR_RIPPLE_LIFE, 0.0, 1.0);
-  float alpha = ring * (1.0 - k) * (0.55 + 0.45 * vIntensity) * vDim;
+  float k = clamp(vAge / DOR_RIPPLE_PULSE, 0.0, 1.0);
+  float halo = 1.0 - smoothstep(0.7, 1.8, abs(d - 12.0));
+  float pulse = uReducedMotion < 0.5 ? ring * (1.0 - k) : 0.0;
+  float alpha = max(halo * 0.45, pulse) * (0.55 + 0.45 * vIntensity) * vDim;
   vec3 color = vColor;
-  if (vAge < DOR_RIPPLE_FLASH) {
+  if (uReducedMotion < 0.5 && vAge < DOR_RIPPLE_FLASH) {
     float flash = (1.0 - smoothstep(0.0, DOR_RIPPLE_FLASH, vAge)) * (1.0 - smoothstep(0.0, 7.0, d));
     // The white spawn flash must respect the same off-thread muting as the
     // ring itself; otherwise a focused view flashes for every article.

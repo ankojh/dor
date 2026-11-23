@@ -43,8 +43,10 @@ export function mergeWireRow(existing: WireRow, incoming: WireRow): WireRow {
   const extra = merged as WireRow & WireExtra;
   extra.country = newExtra.country || oldExtra.country;
   extra.lang = newExtra.lang || oldExtra.lang;
-  extra.lat = newExtra.lat !== 0 && newExtra.lat !== undefined ? newExtra.lat : oldExtra.lat;
-  extra.lon = newExtra.lon !== 0 && newExtra.lon !== undefined ? newExtra.lon : oldExtra.lon;
+  // Treat coordinates as a pair. A located update may legitimately move to
+  // the equator/prime meridian, including (0, 0); partial clean rows may not.
+  extra.lat = newExtra.located ? newExtra.lat : oldExtra.lat;
+  extra.lon = newExtra.located ? newExtra.lon : oldExtra.lon;
   extra.located = newExtra.located || oldExtra.located;
   extra.approxPrompts =
     newExtra.approxPrompts && newExtra.approxPrompts.length > 0

@@ -7,6 +7,7 @@ import type {
 import { CATEGORY_COLORS, DEFAULT_STRENGTH_FLOOR, LINK_COLORS } from "../encoding";
 import { choosePick, decodePickId, type PickHit } from "../pick";
 import { lngLatToMercator, matrixTranslate, splitMercator } from "../mercator";
+import { RIPPLE_PULSE_SECONDS } from "../ripples";
 import type { FakeInit, FocusPatch, StreamPatch } from "../../worker/fake/protocol";
 import { GlobeGpuData } from "./buffers";
 import {
@@ -108,6 +109,7 @@ const COMMON_UNIFORMS = [
   "uDropPulses",
   "uDropThematic",
   "uHeatOn",
+  "uReducedMotion",
 ];
 
 /**
@@ -132,6 +134,9 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   private tethersVisible = true;
   private heatVisible = true;
   private quality = 0;
+  private readonly reducedMotion = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
 
   private dotProgram: ProgramInfo | null = null;
   private arcProgram: ProgramInfo | null = null;
@@ -490,6 +495,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     if (dropThematic) gl.uniform1f(dropThematic, state.dropThematic);
     const heatOn = set("uHeatOn");
     if (heatOn) gl.uniform1f(heatOn, state.heatOn);
+    const reducedMotion = set("uReducedMotion");
+    if (reducedMotion) gl.uniform1f(reducedMotion, this.reducedMotion?.matches ? 1 : 0);
   }
 
   storyAnimation(index: number) {
@@ -504,6 +511,19 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   }
 
   stream(patch: StreamPatch): void {
+    // Keep the bounded recent slots through a style/context rebuild. Their
+    // original epoch timestamps ensure restoration cannot restart animations.
+    if (this.init) for (const ripple of patch.ripples) {
+      const arrays = this.init.ripples;
+      const i = ripple.slot;
+      if (i < 0 || i >= this.init.rippleCapacity) continue;
+      arrays.mercHi.set(ripple.mercHi, i * 2);
+      arrays.mercLo.set(ripple.mercLo, i * 2);
+      arrays.category[i] = ripple.category;
+      arrays.spawnAt[i] = ripple.spawnAt;
+      arrays.intensity[i] = ripple.intensity;
+      arrays.storyIndex[i] = ripple.storyIndex;
+    }
     this.data?.updateStream(patch);
   }
 
@@ -814,5 +834,10 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     }
 
     gl.bindVertexArray(null);
+    // Only the bounded GPU slots need animation frames. Halos remain static
+    // after the pulse; worker expiry clears them even on a quiet stream.
+    if (this.timeOverride === null && !this.reducedMotion?.matches && this.init?.ripples.spawnAt.some((at, i) =>
+      this.init!.ripples.intensity[i]! > 0 && state.time >= at && state.time - at < RIPPLE_PULSE_SECONDS,
+    )) this.map.triggerRepaint();
   }
 }

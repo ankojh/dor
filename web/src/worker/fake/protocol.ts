@@ -148,7 +148,7 @@ export type RippleArrays = {
   category: Uint8Array;
   spawnAt: Float32Array;
   intensity: Float32Array;
-  /** Story that spawned the ripple; -1 for an empty slot. */
+  /** Story slot; -1 = article-only/mixed/empty, -2 = dimmed article/mixed cell. */
   storyIndex: Int32Array;
 };
 

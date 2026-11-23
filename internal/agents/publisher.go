@@ -424,6 +424,7 @@ func (c *publisherCore) onArticle(a *dorv1.Article, placed bool) {
 		StoryId:            a.StoryId,
 		Title:              a.Title,
 		Source:             a.SourceId,
+		Url:                a.Url,
 		Place:              place,
 		Category:           category,
 		At:                 a.PublishedAt,
@@ -453,6 +454,11 @@ func (c *publisherCore) onArticle(a *dorv1.Article, placed bool) {
 		wire.At = maintenance.ApplyPolicy(policy, a.Id, wire.At)
 	}
 	if prev, ok := c.wireRows[a.Id]; ok && prev != nil {
+		// Clean/placed enrichment may be sparse; retain the canonical source
+		// carried by an earlier copy of this same article.
+		if wire.Url == "" {
+			wire.Url = prev.Url
+		}
 		wire.PromptScores = prev.PromptScores
 		wire.ApproxPrompts = prev.ApproxPrompts
 		if !placed && c.placed[a.Id] {

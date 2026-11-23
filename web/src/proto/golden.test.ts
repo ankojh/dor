@@ -104,6 +104,7 @@ function expectWireRow(row: WireRow): void {
   expect(row.storyId).toBe("story-1");
   expect(row.title).toBe("Flooding «Paris»");
   expect(row.source).toBe("BBC");
+  expect(row.url).toBe("https://example.com/a?utm_source=test");
   expect(row.place).toBe("Paris, France");
   expect(row.category).toBe(Category.ECONOMY);
   expect(row.at).toBe(1_700_000_400n);

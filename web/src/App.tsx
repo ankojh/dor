@@ -22,6 +22,7 @@ import { arrivalBars, arrivalRate, RECENT_IDENTITY_LIMIT } from "./live/wire-arr
 import { matchesSourceFilter, sourceFilterIds } from "./live/source-names";
 import { nextTabStop } from "./ui/focus";
 import { channelLabel } from "./ui/labels";
+import { SourceLink, safeArticleURL } from "./ui/source-link";
 import {
   localClock,
   localTime,
@@ -486,7 +487,10 @@ export function App() {
       if (oldId && oldId !== id) storyContexts.delete(oldId);
       storyContextSlots.set(entry.index, id);
       storyContexts.set(id, {
-        title, sourceCount, place, index: entry.index,
+        title,
+        sourceCount,
+        place,
+        index: entry.index,
         location: { lng: entry.lng, lat: entry.lat },
       });
       changed = true;
@@ -643,6 +647,110 @@ export function App() {
   const storyCount = createMemo(() => globe().storyCount);
   const linkCount = createMemo(() => globe().linkCount);
   const topStories = createMemo(() => globe().topStories.slice(0, 6));
+  const focusedSource = createMemo(() => {
+    const storyId = focus()?.storyId;
+    if (!storyId) return null;
+    const articles = storyDetails()?.story.id === storyId ? storyDetails()!.articles : [];
+    const key = selectedArticle();
+    const item = wireRows().find((item) => item.key === key && item.row.storyId === storyId);
+    const exact = articles.find((article) => article.article_id === (item?.row.articleId || key));
+    if (item) {
+      return {
+        exact: true,
+        article: {
+          article_id: item.row.articleId,
+          source_id: item.row.source,
+          source_name: exact?.source_name || wireSourceName(item.row),
+          url: item.row.url || exact?.url || "",
+          title: item.row.title || exact?.title || "Untitled article",
+          published_at: Number(item.row.at) || exact?.published_at || 0,
+        } satisfies StoryArticle,
+      };
+    }
+    if (exact) return { exact: true, article: exact };
+    // Globe/deep-link selection identifies a story, not necessarily an article.
+    // Name this as a source choice rather than claiming it is the selected row.
+    const choice = articles.find((article) => safeArticleURL(article.url)) ?? articles[0];
+    return choice ? { exact: false, article: choice } : null;
+  });
+  const FocusedSourceAction = () => (
+    <div class="focused-source">
+      <Show
+        when={focusedSource()}
+        fallback={
+          <span class="source-unavailable">
+            Source link unavailable · choose an article from the latest news
+          </span>
+        }
+      >
+        {(source) => (
+          <>
+            <span class="cap">{source().exact ? "Selected article" : "Source choice"}</span>
+            <p class="focused-source-title">{source().article.title}</p>
+            <time
+              class="cap"
+              title={displayDateTime(source().article.published_at * 1000)}
+              aria-label={`Published ${displayDateTime(source().article.published_at * 1000)}`}
+            >
+              {displayTime(source().article.published_at * 1000)}
+            </time>
+            <SourceLink
+              url={source().article.url}
+              publisher={source().article.source_name || source().article.source_id}
+              title={source().article.title}
+              original
+            />
+          </>
+        )}
+      </Show>
+    </div>
+  );
+  const SourceArticles = () => (
+    <Show when={storyDetails()}>
+      {(detailsData) => (
+        <div class="source-list">
+          <div class="tierh">
+            <span class="cap">Source articles</span>
+            <span class="cap">
+              {detailsData().sources.length} feeds · {detailsData().articles.length} recent
+            </span>
+          </div>
+          <Show
+            when={detailsData().articles.length > 0}
+            fallback={<span class="cap">Source list not available yet</span>}
+          >
+            <For each={detailsData().articles}>
+              {(article) => (
+                <div class="source-article">
+                  <span class="src-name">{article.source_name || article.source_id}</span>
+                  <span class="src-title" title={article.title}>
+                    {article.title}
+                  </span>
+                  <time
+                    class="src-time"
+                    title={displayDateTime(article.published_at * 1000)}
+                    aria-label={`Published ${displayDateTime(article.published_at * 1000)}`}
+                  >
+                    {displayTime(article.published_at * 1000)}
+                  </time>
+                  <SourceLink
+                    url={article.url}
+                    publisher={article.source_name || article.source_id}
+                    title={article.title}
+                  />
+                </div>
+              )}
+            </For>
+            <Show when={detailsData().articles_truncated}>
+              <span class="cap">
+                Newest {detailsData().articles.length} available articles shown
+              </span>
+            </Show>
+          </Show>
+        </div>
+      )}
+    </Show>
+  );
   const threadIds = createMemo(() => new Set(focus()?.threadStoryIds ?? []));
   createEffect(() => {
     liveGlobe?.setLabelsDimmed(globe().match.active && globe().match.matched === 0);
@@ -790,7 +898,7 @@ export function App() {
       return displayRows().length;
     },
     getScrollElement: () => scrollElement,
-    estimateSize: () => 54,
+    estimateSize: () => 76,
     overscan: 10,
   });
 
@@ -1571,14 +1679,15 @@ export function App() {
         setWireArrivals(message.wireArrivals ?? []);
         workerBounds = message.bounds;
         setLastSeq(message.seq);
-        for (const op of message.stories) if (op.op === "remove") {
-          const id = storyContextSlots.get(op.index);
-          if (id) {
-            storyContexts.delete(id);
-            storyContextSlots.delete(op.index);
-            setStoryContextVersion((version) => version + 1);
+        for (const op of message.stories)
+          if (op.op === "remove") {
+            const id = storyContextSlots.get(op.index);
+            if (id) {
+              storyContexts.delete(id);
+              storyContextSlots.delete(op.index);
+              setStoryContextVersion((version) => version + 1);
+            }
           }
-        }
         rememberStoryContexts(message.summaries);
         liveGlobe?.queuePatch(message);
         for (const hit of message.alerts) handleAlertHit(hit);
@@ -2239,9 +2348,7 @@ export function App() {
           </Show>
           <span class={`health ${healthClass(health())}`} title={health().detail}>
             {healthLabel(health())}
-            <b title="Time since the last actually received article">
-              {arrivalAgeLabel()}
-            </b>
+            <b title="Time since the last actually received article">{arrivalAgeLabel()}</b>
           </span>
           <span
             tabindex="0"
@@ -2689,6 +2796,13 @@ export function App() {
                                 </Show>
                               </span>
                             </button>
+                            <div class="wr-source">
+                              <SourceLink
+                                url={row.url}
+                                publisher={wireSourceName(row)}
+                                title={row.title}
+                              />
+                            </div>
                             <span
                               class={`pl ${place.global ? "global" : ""}`}
                               data-place={place.global ? "global" : place.text}
@@ -2697,9 +2811,7 @@ export function App() {
                               <Show when={prompts().length > 0 && activeScore(row) > 0}>
                                 <span
                                   class="match-score"
-                                  title={
-                                    isApproxMatch(row) ? "Approximate match" : "Prompt match"
-                                  }
+                                  title={isApproxMatch(row) ? "Approximate match" : "Prompt match"}
                                 >
                                   {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}
                                 </span>
@@ -2709,7 +2821,8 @@ export function App() {
                                   class="wr-globe"
                                   disabled={!globe().ready}
                                   onClick={() => {
-                                    if (location) liveGlobe?.setView([location.lng, location.lat], 5);
+                                    if (location)
+                                      liveGlobe?.setView([location.lng, location.lat], 5);
                                   }}
                                   title={`Show location of ${row.title || "article"} on globe`}
                                 >
@@ -3267,6 +3380,7 @@ export function App() {
               </div>
               <div class="sec">
                 <h1>{storyText()?.title || details().story.title}</h1>
+                <FocusedSourceAction />
                 <div class="facts">
                   <span>
                     first seen{" "}
@@ -3367,48 +3481,9 @@ export function App() {
                   <span class="cap">Multi-region · {partyCount()} parties</span>
                 </Show>
               </div>
-              <Show when={storyDetails()}>
-                {(detailsData) => (
-                  <div class="sec">
-                    <div class="tierh">
-                      <span class="cap">Sources</span>
-                      <span class="cap">
-                        {detailsData().sources.length} feeds · {detailsData().articles.length}{" "}
-                        recent
-                      </span>
-                    </div>
-                    <Show
-                      when={detailsData().articles.length > 0}
-                      fallback={<span class="cap">Source list not available yet</span>}
-                    >
-                      <For each={detailsData().articles.slice(0, 6)}>
-                        {(article) => (
-                          <a
-                            class="source-article"
-                            href={article.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={article.title}
-                          >
-                            <span class="src-name">{article.source_name || article.source_id}</span>
-                            <span class="src-title">{article.title}</span>
-                            <time
-                              class="src-time"
-                              title={displayDateTime(article.published_at * 1000)}
-                              aria-label={`Published ${displayDateTime(article.published_at * 1000)}`}
-                            >
-                              {displayTime(article.published_at * 1000)}
-                            </time>
-                          </a>
-                        )}
-                      </For>
-                      <Show when={detailsData().articles_truncated}>
-                        <span class="cap">Newest 20 shown</span>
-                      </Show>
-                    </Show>
-                  </div>
-                )}
-              </Show>
+              <div class="sec">
+                <SourceArticles />
+              </div>
               <Show when={details().hud.links.length > 0}>
                 <div class="sec side-links">
                   <For each={linkTiers()}>
@@ -3505,6 +3580,7 @@ export function App() {
           </div>
           <div class="mobile-story-scroll">
             <h2>{storyText()?.title || focus()!.story.title}</h2>
+            <FocusedSourceAction />
             <div class="facts">
               <span>
                 <b>{focus()!.hud.story.sources}</b> sources
@@ -3526,6 +3602,7 @@ export function App() {
             >
               <p class="brief">{storyText()!.brief}</p>
             </Show>
+            <SourceArticles />
             <Show when={focus()!.hud.links.length > 0}>
               <div class="mobile-links">
                 <For each={linkTiers()}>
@@ -3720,7 +3797,9 @@ export function App() {
                               {hit.level === "escalated" ? "↑ " : ""}
                               {hit.title}
                               {approximateLabel(hit.approx)} ·{" "}
-                              <time aria-label={`Alert fired ${displayDateTime(alertFiredMs(hit.fired_at))}`}>
+                              <time
+                                aria-label={`Alert fired ${displayDateTime(alertFiredMs(hit.fired_at))}`}
+                              >
                                 {displayTime(alertFiredMs(hit.fired_at))}
                               </time>
                             </button>

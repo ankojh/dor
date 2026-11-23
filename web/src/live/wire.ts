@@ -30,6 +30,7 @@ export function mergeWireRow(existing: WireRow, incoming: WireRow): WireRow {
     storyId: incoming.storyId || existing.storyId,
     title: incoming.title || existing.title,
     source: incoming.source || existing.source,
+    url: incoming.url || existing.url,
     place: incoming.place || existing.place,
     category:
       incoming.category !== 0 || existing.category === 0 ? incoming.category : existing.category,

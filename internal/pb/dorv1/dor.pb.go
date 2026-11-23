@@ -1515,8 +1515,10 @@ type WireRow struct {
 	PlaceBackend       string  `protobuf:"bytes,20,opt,name=place_backend,json=placeBackend,proto3" json:"place_backend,omitempty"`
 	PlaceDegraded      bool    `protobuf:"varint,21,opt,name=place_degraded,json=placeDegraded,proto3" json:"place_degraded,omitempty"`
 	PlaceFallback      bool    `protobuf:"varint,22,opt,name=place_fallback,json=placeFallback,proto3" json:"place_fallback,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Canonical original article URL. Empty on historical rows without a URL.
+	Url           string `protobuf:"bytes,23,opt,name=url,proto3" json:"url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WireRow) Reset() {
@@ -1701,6 +1703,13 @@ func (x *WireRow) GetPlaceFallback() bool {
 		return x.PlaceFallback
 	}
 	return false
+}
+
+func (x *WireRow) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
 }
 
 // Delta is one numbered change pushed to browsers.
@@ -3150,7 +3159,7 @@ const file_dor_v1_dor_proto_rawDesc = "" +
 	"generation\x18\a \x01(\x04R\n" +
 	"generation\x12\x16\n" +
 	"\x06approx\x18\b \x01(\bR\x06approx\x12!\n" +
-	"\fsource_count\x18\t \x01(\rR\vsourceCount\"\x8e\x06\n" +
+	"\fsource_count\x18\t \x01(\rR\vsourceCount\"\xa0\x06\n" +
 	"\aWireRow\x12\x1d\n" +
 	"\n" +
 	"article_id\x18\x01 \x01(\tR\tarticleId\x12\x19\n" +
@@ -3175,7 +3184,8 @@ const file_dor_v1_dor_proto_rawDesc = "" +
 	"\x13category_confidence\x18\x13 \x01(\x02R\x12categoryConfidence\x12#\n" +
 	"\rplace_backend\x18\x14 \x01(\tR\fplaceBackend\x12%\n" +
 	"\x0eplace_degraded\x18\x15 \x01(\bR\rplaceDegraded\x12%\n" +
-	"\x0eplace_fallback\x18\x16 \x01(\bR\rplaceFallback\x1a?\n" +
+	"\x0eplace_fallback\x18\x16 \x01(\bR\rplaceFallback\x12\x10\n" +
+	"\x03url\x18\x17 \x01(\tR\x03url\x1a?\n" +
 	"\x11PromptScoresEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x02R\x05value:\x028\x01\"\xb0\x02\n" +

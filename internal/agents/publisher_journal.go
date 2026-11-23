@@ -187,7 +187,7 @@ func (c *publisherCore) installCommitted(state *publication.State, pending *publ
 		c.inflight = &publisherBatch{data: pending.Data, deltas: batch.Deltas, reserved: true, revisions: maps.Clone(c.revisions), scores: cloneScores(c.scores), record: pending}
 		for _, d := range batch.Deltas {
 			if row := d.GetWire(); row != nil {
-				c.wireRows[row.ArticleId] = row
+				c.wireRows[row.ArticleId] = publication.PreserveWireURL(c.wireRows[row.ArticleId], row)
 			}
 		}
 		c.checkpoint.Pending = pending.Data

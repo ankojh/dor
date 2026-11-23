@@ -239,6 +239,8 @@ message WireRow {
   string place_backend = 20;
   bool place_degraded = 21;
   bool place_fallback = 22;
+  // Canonical original article URL. Empty on historical rows without a URL.
+  string url = 23;
 }
 
 // Delta is one numbered change pushed to browsers.

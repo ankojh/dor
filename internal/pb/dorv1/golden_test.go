@@ -117,6 +117,7 @@ func goldenWireRow() *WireRow {
 		StoryId:            "story-1",
 		Title:              "Flooding «Paris»",
 		Source:             "BBC",
+		Url:                "https://example.com/a?utm_source=test",
 		Place:              "Paris, France",
 		Category:           Category_CATEGORY_ECONOMY,
 		At:                 1_700_000_400,

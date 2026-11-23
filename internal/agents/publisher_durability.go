@@ -333,7 +333,7 @@ func (c *publisherCore) restoreV1(ctx context.Context) error {
 				if c.wireRows[row.ArticleId] == nil {
 					c.wireOrder = append(c.wireOrder, row.ArticleId)
 				}
-				c.wireRows[row.ArticleId] = row
+				c.wireRows[row.ArticleId] = publication.PreserveWireURL(c.wireRows[row.ArticleId], row)
 			}
 		}
 	}
@@ -612,6 +612,7 @@ func (c *publisherCore) applyDeltaLocked(d *dorv1.Delta) {
 		}
 	case *dorv1.Delta_Wire:
 		if row := body.Wire; row != nil {
+			row = publication.PreserveWireURL(c.wireRows[row.ArticleId], row)
 			for i, prev := range c.wire {
 				if prev.ArticleId == row.ArticleId && c.wireRows[row.ArticleId] == prev {
 					c.wireRows[row.ArticleId] = row

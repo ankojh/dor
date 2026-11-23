@@ -23,6 +23,18 @@ func WireSuppressed(row *dorv1.WireRow) bool {
 	return row != nil && row.At <= WireSuppressedAt
 }
 
+// PreserveWireURL keeps a known source URL when replay or enrichment supplies
+// a sparse row. Copy only when needed: sealed publication values are immutable.
+// All incoming suppression/metadata fields remain authoritative.
+func PreserveWireURL(existing, incoming *dorv1.WireRow) *dorv1.WireRow {
+	if incoming == nil || incoming.Url != "" || existing == nil || existing.Url == "" {
+		return incoming
+	}
+	next := proto.Clone(incoming).(*dorv1.WireRow)
+	next.Url = existing.Url
+	return next
+}
+
 // State contains committed data only. Admitted but uncommitted rows never enter
 // a base checkpoint. Orders are persisted because map iteration is not eviction.
 type State struct {
@@ -204,7 +216,8 @@ func (s *State) Apply(r *Record, raw uint64) error {
 			if b.Wire == nil {
 				return errors.New("publication: nil wire")
 			}
-			s.Rows[b.Wire.ArticleId] = b.Wire
+			row := PreserveWireURL(s.Rows[b.Wire.ArticleId], b.Wire)
+			s.Rows[row.ArticleId] = row
 			for i, v := range s.RecentWire {
 				if v.ArticleId == b.Wire.ArticleId {
 					s.RecentWire = append(s.RecentWire[:i], s.RecentWire[i+1:]...)
@@ -212,7 +225,7 @@ func (s *State) Apply(r *Record, raw uint64) error {
 				}
 			}
 			if !WireSuppressed(b.Wire) {
-				s.RecentWire = append(s.RecentWire, b.Wire)
+				s.RecentWire = append(s.RecentWire, row)
 				if len(s.RecentWire) > 500 {
 					s.RecentWire = append([]*dorv1.WireRow(nil), s.RecentWire[len(s.RecentWire)-500:]...)
 				}

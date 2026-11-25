@@ -660,11 +660,13 @@ export function EvolutionPage() {
                   ? "Story history unavailable"
                   : isHistorical()
                     ? "Historical revision frozen"
-                    : "Latest retained state"}
+                    : "Latest recorded state · capture may lag"}
             </span>
             <span class="activity-muted">{coverageText(page()?.coverage)}</span>
             <span class="sr-only" aria-live="polite">
-              {isHistorical() ? "Historical revision selected" : "Current retained state"}
+              {isHistorical()
+                ? "Historical revision selected"
+                : "Latest recorded state; capture may lag"}
             </span>
           </div>
 
@@ -723,7 +725,7 @@ export function EvolutionPage() {
                   onClick={selectCurrent}
                 >
                   <b>Current</b>
-                  <span>Latest retained story state</span>
+                  <span>Latest recorded state · capture may lag</span>
                 </button>
                 <For each={items()}>
                   {(item) => {
@@ -845,12 +847,12 @@ export function EvolutionPage() {
                         <b>
                           {isHistorical()
                             ? `Recorded state at ${localDateTime(Date.parse(data().revision.recorded_at))}`
-                            : "Latest retained recorded state"}
+                            : "Latest recorded state"}
                         </b>
                         <p>
                           {isHistorical()
                             ? "This content is frozen at the selected revision. No live story panel or brief generator is used."
-                            : "This is the latest retained revision, not a continuous live reconstruction."}
+                            : "This is the latest recorded revision. Capture can lag the live world; this is not a world reconstruction."}
                         </p>
                         <Show when={data().revision.observed_at}>
                           <p class="activity-muted">

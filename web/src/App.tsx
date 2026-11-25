@@ -1382,6 +1382,7 @@ export function App() {
   };
 
   const processingHref = (storyId: string | null, articleId?: string | null): string => {
+    view();
     const params = new URLSearchParams();
     if (storyId) params.set("story", storyId);
     if (articleId) params.set("article", articleId);
@@ -1389,28 +1390,21 @@ export function App() {
     return `/activity?${params.toString()}`;
   };
 
-  const openProcessing = (
-    event: MouseEvent,
-    storyId: string | null,
-    articleId?: string | null,
-  ): void => {
-    event.preventDefault();
+  const openProcessing = (storyId: string | null, _articleId?: string | null): void => {
     syncHash(storyId);
-    location.assign(processingHref(storyId, articleId));
   };
 
   const evolutionHref = (storyId: string | null): string => {
+    view();
     const params = new URLSearchParams();
     if (storyId) params.set("story", storyId);
     params.set("back", `${location.pathname}${location.search}${location.hash}`);
     return `/evolution?${params.toString()}`;
   };
 
-  const openEvolution = (event: MouseEvent, storyId: string | null): void => {
-    event.preventDefault();
+  const openEvolution = (storyId: string | null): void => {
     if (!storyId) return;
     syncHash(storyId);
-    location.assign(evolutionHref(storyId));
   };
 
   const detailsMiss = new TtlLruCache<string, true>();
@@ -2349,9 +2343,8 @@ export function App() {
               focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
               focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
             )}
-            onClick={(event) =>
+            onClick={() =>
               openProcessing(
-                event,
                 focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
                 focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
               )
@@ -3686,9 +3679,8 @@ export function App() {
                       selectedItem()?.row.storyId ?? null,
                       selectedItem()?.row.articleId ?? null,
                     )}
-                    onClick={(event) =>
+                    onClick={() =>
                       openProcessing(
-                        event,
                         selectedItem()?.row.storyId ?? null,
                         selectedItem()?.row.articleId ?? null,
                       )
@@ -3701,7 +3693,7 @@ export function App() {
                       <a
                         class="text-btn activity-story-link"
                         href={evolutionHref(storyId())}
-                        onClick={(event) => openEvolution(event, storyId())}
+                        onClick={() => openEvolution(storyId())}
                       >
                         Story evolution →
                       </a>
@@ -3730,9 +3722,8 @@ export function App() {
                         details().story.id,
                         focusedSource()?.article.article_id ?? null,
                       )}
-                      onClick={(event) =>
+                      onClick={() =>
                         openProcessing(
-                          event,
                           details().story.id,
                           focusedSource()?.article.article_id ?? null,
                         )
@@ -3743,7 +3734,7 @@ export function App() {
                     <a
                       class="text-btn activity-story-link"
                       href={evolutionHref(details().story.id)}
-                      onClick={(event) => openEvolution(event, details().story.id)}
+                      onClick={() => openEvolution(details().story.id)}
                     >
                       Story evolution →
                     </a>

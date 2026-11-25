@@ -27,6 +27,7 @@ import (
 	"github.com/ankojh/dor/internal/fetch"
 	"github.com/ankojh/dor/internal/gateway"
 	"github.com/ankojh/dor/internal/geo"
+	"github.com/ankojh/dor/internal/history"
 	"github.com/ankojh/dor/internal/httpguard"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/matcher"
@@ -65,6 +66,7 @@ type config struct {
 
 	activityEnabled   bool
 	activityRetention time.Duration
+	historyRetention  time.Duration
 
 	gatewayAddr    string
 	gatewayID      string
@@ -129,6 +131,7 @@ func runCommand(args []string) error {
 
 		activityEnabled:   envBoolOr("DOR_ACTIVITY_ENABLED", true),
 		activityRetention: envDurationOr("DOR_ACTIVITY_RETENTION", 7*24*time.Hour),
+		historyRetention:  envDurationOr("DOR_HISTORY_RETENTION", 7*24*time.Hour),
 
 		gatewayAddr:    envOr("DOR_GATEWAY_ADDR", gateway.DefaultAddr),
 		gatewayID:      envOr("DOR_GATEWAY_ID", ""),
@@ -191,6 +194,7 @@ func runCommand(args []string) error {
 	fs.IntVar(&cfg.dbMaxConns, "db-max-conns", cfg.dbMaxConns, "Postgres pool size")
 	fs.BoolVar(&cfg.activityEnabled, "activity-enabled", cfg.activityEnabled, "record per-report processing activity in Postgres")
 	fs.DurationVar(&cfg.activityRetention, "activity-retention", cfg.activityRetention, "how long processing activity is retained")
+	fs.DurationVar(&cfg.historyRetention, "history-retention", cfg.historyRetention, "how long story revisions and relationship events are retained")
 
 	fs.StringVar(&cfg.gatewayAddr, "gateway-addr", cfg.gatewayAddr, "WebSocket gateway listen address; empty disables it")
 	fs.StringVar(&cfg.gatewayOrigins, "gateway-origins", cfg.gatewayOrigins, "comma-separated WebSocket Origin patterns")
@@ -374,6 +378,10 @@ func runCommand(args []string) error {
 		}()
 		logger.Info("processing activity capture ready", "retention", activity.FormatCoverage(cfg.activityRetention))
 	}
+	if dbStore != nil && cfg.historyRetention > 0 {
+		go history.RunPruner(ctx, dbStore.Pool(), cfg.historyRetention, logger)
+		logger.Info("story history capture ready", "retention", activity.FormatCoverage(cfg.historyRetention))
+	}
 
 	// The runtime participant must exist before agents start. It pauses raw
 	// producers and blocks new writer admissions as soon as the durable
@@ -551,6 +559,7 @@ func runCommand(args []string) error {
 		if dbStore != nil {
 			gwCfg.Store = dbStore
 			gwCfg.Activity = activity.NewReader(dbStore.Pool(), cfg.activityRetention, activityRecorder)
+			gwCfg.History = history.NewReader(dbStore.Pool(), cfg.historyRetention)
 		}
 		gwCfg.Places = enrichmentDeps.Gazetteer
 		gwCfg.Ops = opsHTTP

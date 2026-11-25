@@ -67,6 +67,11 @@ The Processing page deep-links as `/activity?article=<id>` or
 `/activity?story=<id>`. It is not mounted by the gateway; an external static host
 must rewrite direct `/activity` requests to `index.html`.
 
+Retained story evolution is read from
+`/api/stories/{id}/history` and `/api/stories/{id}/history/{revision}`. The
+history stores bounded immutable snapshots and relationship lifecycle events in
+the shared Postgres backend; it is not a replay of source events.
+
 Checks:
 
 ```bash

@@ -117,6 +117,7 @@ type Config struct {
 	Push     PushConfig
 	Store    StoryStore
 	Activity ActivityStore
+	History  StoryHistoryStore
 	Places   *geo.Gazetteer
 	// Ops mounts /ops, /api/ops, the narrow runtime controls and the
 	// wrong-link report queue. Nil serves only the gateway endpoints.
@@ -205,6 +206,8 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/text", s.handleText)
 	mux.HandleFunc("GET /api/stories", s.handleStories)
 	mux.HandleFunc("GET /api/stories/{id}", s.handleStoryDetail)
+	mux.HandleFunc("GET /api/stories/{id}/history", s.handleStoryHistory)
+	mux.HandleFunc("GET /api/stories/{id}/history/{revision}", s.handleStoryHistoryRevision)
 	mux.HandleFunc("GET /api/activity", s.handleActivityList)
 	mux.HandleFunc("GET /api/activity/articles/{id}", s.handleActivityArticle)
 	mux.HandleFunc("GET /api/activity/stories/{id}", s.handleActivityStory)

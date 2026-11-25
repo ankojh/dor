@@ -18,6 +18,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ankojh/dor/internal/history"
 )
 
 const (
@@ -369,6 +371,10 @@ RETURNING id`, r.ArticleIDs, r.ID, r.Category)
 				}
 			}
 		}
+		observedAt := r.UpdatedAt
+		if err := history.CaptureStory(ctx, tx, r.ID, "story", &observedAt); err != nil {
+			return nil, fmt.Errorf("store: capture story history %s: %w", r.ID, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("store: commit stories batch: %w", err)
@@ -382,14 +388,28 @@ func (s *Store) AssignStory(ctx context.Context, articleID, storyID string, cate
 	if articleID == "" || storyID == "" {
 		return false, nil
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("store: begin assign article %s: %w", articleID, err)
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
 UPDATE articles SET story_id = $2,
     category = CASE WHEN category = 0 AND cat_conf <= 0 AND $3::smallint <> 0 THEN $3::smallint ELSE category END
 WHERE id = $1`, articleID, storyID, category)
 	if err != nil {
 		return false, fmt.Errorf("store: assign article %s: %w", articleID, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if err := history.CaptureStory(ctx, tx, storyID, "membership", nil); err != nil {
+		return false, fmt.Errorf("store: capture assignment history %s: %w", storyID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("store: commit assign article %s: %w", articleID, err)
+	}
+	return true, nil
 }
 
 // UpsertArticleEnrichment applies the classification, confidence, detected

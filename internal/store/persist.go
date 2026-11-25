@@ -2,8 +2,13 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ankojh/dor/internal/history"
 )
 
 // UpsertLinks mirrors relation upserts and removals. A Remove record deletes
@@ -39,7 +44,8 @@ ON CONFLICT (a, b) DO UPDATE SET
     strength = EXCLUDED.strength,
     updated_at = EXCLUDED.updated_at,
     decays_at = EXCLUDED.decays_at,
-    unverified = EXCLUDED.unverified`
+    unverified = EXCLUDED.unverified
+RETURNING a`
 	const remove = `
 WITH authority AS (
     INSERT INTO link_generations (a, b, generation, removed)
@@ -53,7 +59,8 @@ WITH authority AS (
 )
 DELETE FROM links
 WHERE a = $1 AND b = $2
-  AND EXISTS (SELECT 1 FROM authority WHERE generation = $3)`
+  AND EXISTS (SELECT 1 FROM authority WHERE generation = $3)
+RETURNING a`
 	for _, r := range records {
 		if r.A == "" || r.B == "" || r.A == r.B {
 			continue
@@ -63,8 +70,18 @@ WHERE a = $1 AND b = $2
 			generation = 1
 		}
 		if r.Remove {
-			if _, err := tx.Exec(ctx, remove, r.A, r.B, int64(generation)); err != nil {
+			var applied string
+			err := tx.QueryRow(ctx, remove, r.A, r.B, int64(generation)).Scan(&applied)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
 				return fmt.Errorf("store: remove link %s/%s: %w", r.A, r.B, err)
+			}
+			if err := history.RecordRelation(ctx, tx, history.RelationInput{
+				A: r.A, B: r.B, Remove: true, Generation: generation,
+			}); err != nil {
+				return fmt.Errorf("store: history remove link %s/%s: %w", r.A, r.B, err)
 			}
 			continue
 		}
@@ -74,9 +91,22 @@ WHERE a = $1 AND b = $2
 		if r.DecaysAt.IsZero() {
 			r.DecaysAt = r.UpdatedAt.Add(48 * time.Hour)
 		}
-		if _, err := tx.Exec(ctx, upsert, r.A, r.B, r.Type, r.Direction, r.Confidence,
-			r.Strength, r.UpdatedAt, r.DecaysAt, r.Unverified, int64(generation)); err != nil {
+		var applied string
+		err := tx.QueryRow(ctx, upsert, r.A, r.B, r.Type, r.Direction, r.Confidence,
+			r.Strength, r.UpdatedAt, r.DecaysAt, r.Unverified, int64(generation)).Scan(&applied)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("store: upsert link %s/%s: %w", r.A, r.B, err)
+		}
+		observedAt := r.UpdatedAt
+		if err := history.RecordRelation(ctx, tx, history.RelationInput{
+			A: r.A, B: r.B, Type: r.Type, Direction: r.Direction,
+			Confidence: r.Confidence, Strength: r.Strength, Unverified: r.Unverified,
+			Generation: generation, ObservedAt: &observedAt,
+		}); err != nil {
+			return fmt.Errorf("store: history upsert link %s/%s: %w", r.A, r.B, err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -92,6 +122,11 @@ func (s *Store) UpsertStoryTexts(ctx context.Context, records []StoryTextRecord)
 	if len(records) == 0 {
 		return nil
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin story texts: %w", err)
+	}
+	defer tx.Rollback(ctx)
 	const sql = `
 UPDATE stories
 SET brief = CASE
@@ -114,9 +149,19 @@ WHERE id = $1`
 		if r.ID == "" {
 			continue
 		}
-		if _, err := s.pool.Exec(ctx, sql, r.ID, r.Brief, r.BriefSource, r.Title, r.TitleSource, r.Model); err != nil {
+		tag, err := tx.Exec(ctx, sql, r.ID, r.Brief, r.BriefSource, r.Title, r.TitleSource, r.Model)
+		if err != nil {
 			return fmt.Errorf("store: story text %s: %w", r.ID, err)
 		}
+		if tag.RowsAffected() == 0 {
+			continue
+		}
+		if err := history.CaptureStory(ctx, tx, r.ID, "brief", nil); err != nil {
+			return fmt.Errorf("store: story text history %s: %w", r.ID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit story texts: %w", err)
 	}
 	return nil
 }

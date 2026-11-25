@@ -130,6 +130,7 @@ Every flag has a `DOR_*` fallback. An explicit flag wins.
 | `--supervisor-restart-min` / `--supervisor-restart-max` | `DOR_SUPERVISOR_RESTART_MIN` / `_MAX` | `5s` / `5m` |
 | `--activity-enabled` | `DOR_ACTIVITY_ENABLED` | `true` (requires the database backend) |
 | `--activity-retention` | `DOR_ACTIVITY_RETENTION` | `168h` (seven days) |
+| `--history-retention` | `DOR_HISTORY_RETENTION` | `168h` (seven days) |
 
 The full Supervisor flag list and production split-process commands are in
 [operations.md](operations.md).
@@ -245,6 +246,74 @@ Coverage includes availability and reason, capture start, retention hours,
 recorder enabled/reason, queue depth, dropped/write-error counts and a partial
 reason. Recorder counters describe the process serving the request; events
 from split processes are still shared through Postgres.
+
+## Story history
+
+Story history answers “what did Dor record about this story at this point, and
+what changed next?” It is not a replay of the source event, a causal chain, or a
+claim about when an event happened. Migrations `0013_story_history` add
+`story_revisions` (per-story immutable snapshots with content hashes),
+`story_revision_heads` (monotonic per-story revision numbers) and
+`story_relation_events` (pair lifecycle including removals).
+
+Writes are atomic with the business transition:
+
+- `UpsertStories` captures the effective post-write story row, bounded place
+  votes and bounded source membership. Heat ticks and no-op updates do not
+  create a revision because `UpdatedAt` is excluded from the content hash.
+- `UpsertStoryTexts` captures title/brief/model changes in the same transaction.
+- `AssignStory` captures a membership revision when a delayed article
+  assignment lands.
+- `UpsertLinks` records only an applied generation-authority projection, after
+  the current link row changed or disappeared. Same-generation redelivery and
+  stale generations create no new event. Removals retain the pair and captured
+  labels even after `links` no longer has the row.
+- The first captured state is labelled `baseline`. Existing stories get one
+  lazily on their first history read; it is recorded at capture time, never
+  backdated to `first_seen`, `published_at` or a fabricated revision time.
+  Baseline relationship rows are labelled `baseline` and do not invent a link
+  creation time.
+
+Snapshots are self-contained and bounded: at most 200 source articles and 100
+place votes per revision. Truncation sets `partial` and a reason rather than
+silently claiming completeness. They store public article title/URL/source,
+publication time, story title/brief/provenance, category/place provenance and
+captured relationship labels. They never store article bodies, prompts, model
+responses, vectors, credentials or private alert content. Current
+`wire_time_suppression` is applied when reading old snapshots, so a later
+suppression also removes the article from historical membership.
+
+Three clocks remain distinct: article `published_at` (source), story
+`first_seen`/`updated_at` (Dor observation/assignment when known), and revision
+`recorded_at` (history recording; `observed_at` is present only when the
+executing path supplied one).
+
+Retention defaults to seven days (`DOR_HISTORY_RETENTION`). The pruner runs
+every ten minutes in bounded 5000-row batches and keeps one baseline revision
+per story plus one anchor revision/event per pair, so the retained interval has
+a usable starting state without unbounded history. A cursor older than the
+retained window returns `410 Gone`; a retained revision whose row was pruned
+returns `revision_not_found`. A missing baseline is reported as partial
+coverage, never reconstructed from publication time.
+
+Read API (no-store, three-second deadline, existing guards):
+
+- `GET /api/stories/{id}/history?cursor=&limit=` returns an ascending unified
+  timeline of `revision` and `relation` items, `next_cursor`, `has_more`,
+  coverage (availability/reason, capture start, retention, baseline,
+  story presence, partial reason) and distinct `story_not_found`,
+  `invalid cursor`, `410 expired cursor` and `cursor_expired` states. Default
+  page size 50, maximum 200.
+- `GET /api/stories/{id}/history/{revision}` returns the immutable revision
+  summary, the self-contained snapshot with current suppression applied, and
+  relationship state as of that revision's `recorded_at`. It also exposes
+  `suppressed_articles` and relationship truncation/partial flags. Revision
+  numbers are stable per story; invalid/unknown revisions return `400`/`404`
+  with machine-readable error codes.
+
+LI-04 consumes these endpoints; it must treat revisions as recorded knowledge,
+not event time, and must not substitute current titles for captured relation
+labels.
 
 ## Subjects
 

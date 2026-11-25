@@ -222,12 +222,18 @@ window is rejected with `410 Gone`; clients resynchronize from a fresh page.
 Read API (no-store, three-second deadline, existing host/origin/session/rate
 guards):
 
-- `GET /api/activity` accepts `stage`, `outcome`, `article`, `story`, `q`
-  (title search, max 80 chars), `since`/`until` (RFC3339), opaque `cursor` and
-  `limit` (default 50, maximum 200). Stage/outcome filters are allowlisted;
-  malformed filters and cursors are rejected. Results are ascending by
-  `(committed_at, id)` with a five-second overlap; clients deduplicate by event
-  `id`. The response carries `server_time`, coverage, `next_cursor` and
+- `GET /api/activity` accepts `tail=1` (newest first page, returned in
+  ascending display order), `stage`, `outcome`, `article`, `story`, `q` (title
+  search, max 80 chars), `since`/`until` (RFC3339), opaque `cursor` and `limit`
+  (default 50, maximum 200). Stage/outcome filters are allowlisted; malformed
+  filters and cursors are rejected. Forward pages use a strict
+  `(committed_at, id)` keyset, so dense activity cannot pin the cursor. A
+  bounded late-commit recheck reads at most ten recent rows before the cursor
+  per page (`late_recheck_limit`); repeated ids are expected and clients
+  deduplicate by event `id`. The five-second recheck is a tolerance, not proof
+  of lossless delivery: a transaction that commits with a commit timestamp
+  older than both the cursor and that window is outside the retained read
+  guarantee. The response carries `server_time`, coverage, `next_cursor` and
   `has_more`.
 - `GET /api/activity/articles/{id}` returns identity aliases, observed attempt
   events and semantic results for one raw or canonical article (default 200,
@@ -415,6 +421,17 @@ ESLint flat config, Prettier, Vitest. The data worker is
 It owns the gateway socket, decode, resume and patch path. The old `ready`
 probe is no longer posted or rendered; it remains only as a protobuf-codegen
 round-trip test. Do not put data work on the main thread.
+
+`web/src/index.tsx` switches by pathname. `/` mounts the globe app and its
+socket; `/activity` lazy-loads a separate read-only Processing page, so it does
+not mount the globe worker or socket. The page accepts
+`/activity?article=<id>`, `/activity?story=<id>`, `stage`/`outcome`/`q` filters
+and a same-origin `back` path for returning to the previous globe story/camera
+state. Filters and selection are mirrored into the URL with `replaceState`.
+The gateway does not serve web assets. Vite dev serves the SPA fallback; an
+external static host must rewrite a direct `/activity` (and `/activity/`) request
+to `/index.html` or deep-link refresh will 404. Do not add a gateway route that
+pretends to host the page.
 
 ## Docker
 

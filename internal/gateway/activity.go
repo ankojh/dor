@@ -31,6 +31,7 @@ func (s *Server) handleActivityList(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	params := activity.ListParams{
+		Tail:    r.URL.Query().Get("tail") == "1",
 		Stage:   strings.TrimSpace(r.URL.Query().Get("stage")),
 		Outcome: strings.TrimSpace(r.URL.Query().Get("outcome")),
 		Article: strings.TrimSpace(r.URL.Query().Get("article")),

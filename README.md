@@ -60,7 +60,12 @@ Web shell (the data worker owns the gateway socket and resume loop):
 
 ```bash
 make web-dev             # http://127.0.0.1:5173
+# separate read-only processing page: http://127.0.0.1:5173/activity
 ```
+
+The Processing page deep-links as `/activity?article=<id>` or
+`/activity?story=<id>`. It is not mounted by the gateway; an external static host
+must rewrite direct `/activity` requests to `index.html`.
 
 Checks:
 

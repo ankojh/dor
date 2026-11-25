@@ -21,6 +21,9 @@ var ErrInvalidCursor = errors.New("activity: malformed cursor")
 
 // ListParams are bounded filters for the activity list.
 type ListParams struct {
+	// Tail asks for the newest events in ascending display order. It is used
+	// for the first page; subsequent polls advance with Cursor.
+	Tail    bool
 	Cursor  string
 	Limit   int
 	Stage   string
@@ -48,7 +51,8 @@ type Coverage struct {
 }
 
 // Page is one bounded activity page. Events are ordered by commit time;
-// clients deduplicate by id because pages overlap by a few seconds.
+// a bounded late-commit recheck may repeat a few already-seen ids, so clients
+// still deduplicate by id. The recheck never blocks forward progress.
 type Page struct {
 	Available     bool     `json:"available"`
 	Reason        string   `json:"reason,omitempty"`
@@ -57,6 +61,7 @@ type Page struct {
 	NextCursor    string   `json:"next_cursor,omitempty"`
 	HasMore       bool     `json:"has_more"`
 	OverlapMS     int64    `json:"overlap_ms"`
+	RecheckLimit  int      `json:"late_recheck_limit"`
 	CursorExpired bool     `json:"cursor_expired,omitempty"`
 	Coverage      Coverage `json:"coverage"`
 }
@@ -106,7 +111,12 @@ func NewReader(pool *pgxpool.Pool, retention time.Duration, recorder Recorder) *
 	return &Reader{pool: pool, retention: retention, recorder: recorder}
 }
 
-const cursorOverlap = 5 * time.Second
+const (
+	cursorOverlap = 5 * time.Second
+	// cursorRecheck bounds how many already-seen late-commit candidates are
+	// re-read per page. It is a tolerance, not proof of complete delivery.
+	cursorRecheck = 10
+)
 
 type cursor struct {
 	at time.Time
@@ -131,7 +141,7 @@ func decodeCursor(raw string) (cursor, error) {
 		return cursor{}, ErrInvalidCursor
 	}
 	var micro int64
-	if _, err := fmt.Sscanf(parts[0], "%d", &micro); err != nil || micro <= 0 || parts[1] == "" {
+	if _, err := fmt.Sscanf(parts[0], "%d", &micro); err != nil || micro <= 0 || parts[1] == "" || len(parts[1]) > 200 {
 		return cursor{}, ErrInvalidCursor
 	}
 	return cursor{at: time.UnixMicro(micro).UTC(), id: parts[1]}, nil
@@ -215,18 +225,8 @@ func (r *Reader) List(ctx context.Context, params ListParams) (Page, error) {
 		args = append(args, value, value)
 		where = append(where, fmt.Sprintf(clause, len(args)-1, len(args)))
 	}
-	from := time.Time{}
 	if !params.Since.IsZero() {
-		from = params.Since.UTC()
-	}
-	if !cur.at.IsZero() {
-		overlapFrom := cur.at.Add(-cursorOverlap)
-		if from.IsZero() || overlapFrom.After(from) {
-			from = overlapFrom
-		}
-	}
-	if !from.IsZero() {
-		addCompare("committed_at", ">=", from)
+		addCompare("committed_at", ">=", params.Since.UTC())
 	}
 	if !params.Until.IsZero() {
 		addCompare("committed_at", "<=", params.Until.UTC())
@@ -246,8 +246,16 @@ func (r *Reader) List(ctx context.Context, params ListParams) (Page, error) {
 	if q := strings.TrimSpace(params.Query); q != "" {
 		addPair("(title ILIKE $%d OR source_name ILIKE $%d)", "%"+escapeLike(q)+"%")
 	}
-	args = append(args, limit+1)
-	query := fmt.Sprintf(`
+	baseArgs, baseWhere := args, where
+
+	queryEvents := func(order string, fetch int, extra func([]any, []string) ([]any, []string)) ([]Event, []time.Time, error) {
+		args := append([]any(nil), baseArgs...)
+		where := append([]string(nil), baseWhere...)
+		if extra != nil {
+			args, where = extra(args, where)
+		}
+		args = append(args, fetch)
+		query := fmt.Sprintf(`
 SELECT id, schema_version, instance_id, stage, kind, outcome, occurred_at,
        input_message_id, input_subject, stream_domain, stream_sequence, delivery,
        attempt, raw_article_id, canonical_article_id, story_id, related_story_id,
@@ -255,40 +263,127 @@ SELECT id, schema_version, instance_id, stage, kind, outcome, occurred_at,
        model, reason_code, summary, committed_at
 FROM processing_events
 WHERE %s
-ORDER BY committed_at ASC, id ASC
-LIMIT $%d`, strings.Join(where, " AND "), len(args))
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
+ORDER BY %s
+LIMIT $%d`, strings.Join(where, " AND "), order, len(args))
+		rows, err := r.pool.Query(ctx, query, args...)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer rows.Close()
+		events := make([]Event, 0, fetch)
+		commits := make([]time.Time, 0, fetch)
+		for rows.Next() {
+			event, commit, err := scanEvent(rows)
+			if err != nil {
+				return nil, nil, err
+			}
+			events = append(events, event)
+			commits = append(commits, commit)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		return events, commits, nil
+	}
+	unavailable := func() (Page, error) {
 		page.Available = false
 		page.Reason = "activity storage is unavailable"
 		page.Coverage.Available = false
 		page.Coverage.Reason = page.Reason
 		return page, nil
 	}
-	defer rows.Close()
-	var events []Event
-	commits := make([]time.Time, 0, limit+1)
-	for rows.Next() {
-		event, commit, err := scanEvent(rows)
+
+	// The first page can tail the newest retained events. Everything after
+	// that advances by the commit-time keyset below.
+	if cur.at.IsZero() && params.Tail {
+		events, commits, err := queryEvents("committed_at DESC, id DESC", limit+1, nil)
 		if err != nil {
-			return page, err
+			return unavailable()
 		}
-		events = append(events, event)
-		commits = append(commits, commit)
+		if len(events) > limit {
+			// The extra row is older than the tail we return.
+			events = events[:limit]
+			commits = commits[:limit]
+		}
+		for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
+			events[i], events[j] = events[j], events[i]
+			commits[i], commits[j] = commits[j], commits[i]
+		}
+		if len(events) > 0 && !commits[len(commits)-1].IsZero() {
+			page.NextCursor = encodeCursor(commits[len(commits)-1], events[len(events)-1].ID)
+		}
+		page.Available = true
+		page.Events = r.enrich(ctx, events)
+		return page, nil
 	}
-	if err := rows.Err(); err != nil {
-		return page, err
+
+	// Forward paging always advances on a strict (committed_at, id) keyset,
+	// so a dense overlap window cannot pin the cursor. A bounded recheck reads
+	// recent rows just before the cursor to tolerate late commits; repeated
+	// ids are expected and clients deduplicate them.
+	recheckLimit := 0
+	if !cur.at.IsZero() && limit > 10 {
+		recheckLimit = cursorRecheck
+		if tenth := limit / 10; tenth < recheckLimit {
+			recheckLimit = tenth
+		}
+		if recheckLimit < 1 {
+			recheckLimit = 1
+		}
 	}
-	if len(events) > limit {
-		events = events[:limit]
-		commits = commits[:limit]
+	page.RecheckLimit = recheckLimit
+	progressLimit := limit - recheckLimit
+
+	var progress []Event
+	var progressCommits []time.Time
+	extra := func(args []any, where []string) ([]any, []string) {
+		if cur.at.IsZero() {
+			return args, where
+		}
+		args = append(args, cur.at, cur.id)
+		where = append(where, fmt.Sprintf("(committed_at, id) > ($%d, $%d)", len(args)-1, len(args)))
+		return args, where
+	}
+	progress, progressCommits, err = queryEvents("committed_at ASC, id ASC", progressLimit+1, extra)
+	if err != nil {
+		return unavailable()
+	}
+	if len(progress) > progressLimit {
+		progress = progress[:progressLimit]
+		progressCommits = progressCommits[:progressLimit]
 		page.HasMore = true
 	}
-	// Cursor order is the database commit clock, not the observed event time.
-	// A later insert can commit after an earlier one, so clients also receive
-	// an overlap window and deduplicate by event id.
-	if len(events) > 0 && !commits[len(commits)-1].IsZero() {
+
+	var recheck []Event
+	if recheckLimit > 0 {
+		recheck, _, err = queryEvents("committed_at DESC, id DESC", recheckLimit,
+			func(args []any, where []string) ([]any, []string) {
+				args = append(args, cur.at.Add(-cursorOverlap), cur.at, cur.id)
+				where = append(where, fmt.Sprintf(
+					"committed_at >= $%d AND (committed_at, id) < ($%d, $%d)",
+					len(args)-2, len(args)-1, len(args)))
+				return args, where
+			})
+		if err != nil {
+			return unavailable()
+		}
+	}
+
+	events := make([]Event, 0, len(recheck)+len(progress))
+	commits := make([]time.Time, 0, len(recheck)+len(progress))
+	for i := len(recheck) - 1; i >= 0; i-- {
+		events = append(events, recheck[i])
+	}
+	for i := range progress {
+		events = append(events, progress[i])
+		commits = append(commits, progressCommits[i])
+	}
+	if len(progress) > 0 && !commits[len(commits)-1].IsZero() {
 		page.NextCursor = encodeCursor(commits[len(commits)-1], events[len(events)-1].ID)
+	} else if !cur.at.IsZero() {
+		// No forward rows: keep the cursor so the bounded recheck can run
+		// again without moving backwards.
+		page.NextCursor = encodeCursor(cur.at, cur.id)
 	}
 	page.Available = true
 	page.Events = r.enrich(ctx, events)

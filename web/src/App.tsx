@@ -1381,6 +1381,24 @@ export function App() {
     }, 180);
   };
 
+  const processingHref = (storyId: string | null, articleId?: string | null): string => {
+    const params = new URLSearchParams();
+    if (storyId) params.set("story", storyId);
+    if (articleId) params.set("article", articleId);
+    params.set("back", `${location.pathname}${location.search}${location.hash}`);
+    return `/activity?${params.toString()}`;
+  };
+
+  const openProcessing = (
+    event: MouseEvent,
+    storyId: string | null,
+    articleId?: string | null,
+  ): void => {
+    event.preventDefault();
+    syncHash(storyId);
+    location.assign(processingHref(storyId, articleId));
+  };
+
   const detailsMiss = new TtlLruCache<string, true>();
   const detailsInflight = new Set<string>();
 
@@ -2310,6 +2328,24 @@ export function App() {
           <span class="mark" />
           <span class="word">DOR</span>
         </div>
+        <nav class="topbar-nav" aria-label="Sections">
+          <a
+            class="activity-nav-link"
+            href={processingHref(
+              focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
+              focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
+            )}
+            onClick={(event) =>
+              openProcessing(
+                event,
+                focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
+                focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
+              )
+            }
+          >
+            Processing
+          </a>
+        </nav>
         <button
           class={`live ${connection() === "online" ? "" : "muted-live"} ${connection()}`}
           aria-expanded={statusOpen()}
@@ -3630,6 +3666,22 @@ export function App() {
                 <div class="sec">
                   <h1>{selectedItem()?.row.title || "Selected article"}</h1>
                   <FocusedSourceAction />
+                  <a
+                    class="text-btn activity-story-link"
+                    href={processingHref(
+                      selectedItem()?.row.storyId ?? null,
+                      selectedItem()?.row.articleId ?? null,
+                    )}
+                    onClick={(event) =>
+                      openProcessing(
+                        event,
+                        selectedItem()?.row.storyId ?? null,
+                        selectedItem()?.row.articleId ?? null,
+                      )
+                    }
+                  >
+                    How Dor processed this →
+                  </a>
                   <p class="scope-note">
                     {selectedItem() ? wirePlace(selectedItem()!.row).text : "Location pending"}.
                     Story details are not ready yet.
@@ -3647,6 +3699,22 @@ export function App() {
                     </h1>
                     <p class="scope-note">{details().hud.story.place}</p>
                     <FocusedSourceAction />
+                    <a
+                      class="text-btn activity-story-link"
+                      href={processingHref(
+                        details().story.id,
+                        focusedSource()?.article.article_id ?? null,
+                      )}
+                      onClick={(event) =>
+                        openProcessing(
+                          event,
+                          details().story.id,
+                          focusedSource()?.article.article_id ?? null,
+                        )
+                      }
+                    >
+                      How Dor processed this →
+                    </a>
                     <details class="story-times">
                       <summary>Story timestamps &amp; source count</summary>
                       <div class="facts">

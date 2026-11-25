@@ -14,6 +14,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const (
+	// historyOverlap/historyRecheck bound the late-commit tolerance for
+	// paginated history. This is explicitly not lossless for arbitrarily late
+	// concurrent commits.
+	historyOverlap = 5 * time.Second
+	historyRecheck = 10
+)
+
 // Reader reads the shared history tables. It remains usable from a
 // gateway-only process that does not run pipeline agents.
 type Reader struct {
@@ -107,10 +115,10 @@ func (r *Reader) List(ctx context.Context, storyID, rawCursor string, limit int)
 	// The pruner keeps one baseline snapshot per story and one anchor event per
 	// relationship. Those anchors may be older than retention; they are still
 	// returned so the advertised interval has a usable starting state.
-	rows, err := r.pool.Query(ctx, `
-SELECT kind, seq, id, recorded_at, summary
+	const timelineBase = `
+SELECT kind, seq, id, recorded_at, summary, article_ids
 FROM (
-    SELECT 'revision'::text AS kind, seq, id, recorded_at, summary
+    SELECT 'revision'::text AS kind, seq, id, recorded_at, summary, article_ids
     FROM story_revisions
     WHERE story_id=$1
     UNION ALL
@@ -122,41 +130,95 @@ FROM (
                'type', type, 'direction', direction, 'confidence', confidence,
                'strength', strength, 'unverified', unverified,
                'observed_at', observed_at, 'recorded_at', recorded_at
-           ) AS summary
+           ) AS summary,
+           ARRAY[]::text[] AS article_ids
     FROM story_relation_events
     WHERE (story_a=$1 OR story_b=$1)
-) timeline
-WHERE (recorded_at, kind, seq) > ($2, $3, $4)
-ORDER BY recorded_at, kind, seq
-LIMIT $5`, storyID, cur.at, cur.kind, cur.seq, limit+1)
-	if err != nil {
-		return unavailablePage(page, err), nil
-	}
-	defer rows.Close()
+) timeline`
 	type row struct {
 		kind       string
 		seq        int64
 		id         string
 		recordedAt time.Time
 		summary    []byte
+		articleIDs []string
 	}
-	items := make([]TimelineItem, 0, limit+1)
-	pos := make([]row, 0, limit+1)
-	for rows.Next() {
-		var item row
-		if err := rows.Scan(&item.kind, &item.seq, &item.id, &item.recordedAt, &item.summary); err != nil {
-			return page, err
+	queryTimeline := func(sql string, args ...any) ([]row, error) {
+		rows, err := r.pool.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, err
 		}
-		pos = append(pos, item)
+		defer rows.Close()
+		out := make([]row, 0, limit+1)
+		for rows.Next() {
+			var item row
+			if err := rows.Scan(&item.kind, &item.seq, &item.id, &item.recordedAt,
+				&item.summary, &item.articleIDs); err != nil {
+				return nil, err
+			}
+			out = append(out, item)
+		}
+		return out, rows.Err()
 	}
-	if err := rows.Err(); err != nil {
-		return page, err
+
+	recheckLimit := 0
+	if !cur.at.IsZero() && limit > 10 {
+		recheckLimit = historyRecheck
+		if tenth := limit / 10; tenth < recheckLimit {
+			recheckLimit = tenth
+		}
+		if recheckLimit < 1 {
+			recheckLimit = 1
+		}
 	}
-	if len(pos) > limit {
-		pos = pos[:limit]
+	page.RecheckLimit = recheckLimit
+	page.OverlapMS = historyOverlap.Milliseconds()
+	progressLimit := limit - recheckLimit
+	var progress []row
+	if cur.at.IsZero() {
+		progress, err = queryTimeline(timelineBase+" ORDER BY recorded_at, kind, seq LIMIT $2",
+			storyID, progressLimit+1)
+	} else {
+		progress, err = queryTimeline(timelineBase+
+			" WHERE (recorded_at, kind, seq) > ($2, $3, $4) ORDER BY recorded_at, kind, seq LIMIT $5",
+			storyID, cur.at, cur.kind, cur.seq, progressLimit+1)
+	}
+	if err != nil {
+		return unavailablePage(page, err), nil
+	}
+	if len(progress) > progressLimit {
+		progress = progress[:progressLimit]
 		page.HasMore = true
 	}
-	for _, item := range pos {
+	var recheck []row
+	if recheckLimit > 0 {
+		recheck, err = queryTimeline(timelineBase+`
+WHERE (recorded_at, kind, seq) < ($2, $3, $4)
+  AND recorded_at >= $5
+ORDER BY recorded_at DESC, kind DESC, seq DESC
+LIMIT $6`, storyID, cur.at, cur.kind, cur.seq,
+			cur.at.Add(-historyOverlap), recheckLimit)
+		if err != nil {
+			return unavailablePage(page, err), nil
+		}
+	}
+	for i, j := 0, len(recheck)-1; i < j; i, j = i+1, j-1 {
+		recheck[i], recheck[j] = recheck[j], recheck[i]
+	}
+	rows := make([]row, 0, len(recheck)+len(progress))
+	rows = append(rows, recheck...)
+	rows = append(rows, progress...)
+
+	// Decode first so serving-time suppression can be applied to list summaries
+	// and relation labels, not only to the source list.
+	type decoded struct {
+		item       TimelineItem
+		articleIDs []string
+	}
+	decodedRows := make([]decoded, 0, len(rows))
+	articleIDs := make(map[string]bool)
+	storyIDs := make(map[string]bool)
+	for _, item := range rows {
 		switch item.kind {
 		case "revision":
 			var revision RevisionSummary
@@ -166,27 +228,182 @@ LIMIT $5`, storyID, cur.at, cur.kind, cur.seq, limit+1)
 			if revision.ID == "" {
 				revision.ID = strconv.FormatInt(revision.Revision, 10)
 			}
-			items = append(items, TimelineItem{Kind: "revision", Revision: &revision})
+			for _, id := range item.articleIDs {
+				if id != "" {
+					articleIDs[id] = true
+				}
+			}
+			decodedRows = append(decodedRows, decoded{
+				item: TimelineItem{Kind: "revision", Revision: &revision}, articleIDs: item.articleIDs,
+			})
 		case "relation":
 			var event RelationEvent
 			if err := json.Unmarshal(item.summary, &event); err != nil {
 				return page, err
 			}
-			items = append(items, TimelineItem{Kind: "relation", Relation: &event})
+			if event.StoryA != "" {
+				storyIDs[event.StoryA] = true
+			}
+			if event.StoryB != "" {
+				storyIDs[event.StoryB] = true
+			}
+			decodedRows = append(decodedRows, decoded{
+				item: TimelineItem{Kind: "relation", Relation: &event},
+			})
 		}
 	}
-	if len(pos) > 0 {
-		last := pos[len(pos)-1]
+	suppressedArticles, err := r.suppressedIDs(ctx, keys(articleIDs))
+	if err != nil {
+		return unavailablePage(page, err), nil
+	}
+	suppressedStories, err := r.allSuppressedStories(ctx, keys(storyIDs))
+	if err != nil {
+		return unavailablePage(page, err), nil
+	}
+	items := make([]TimelineItem, 0, len(decodedRows))
+	for i := range decodedRows {
+		switch decodedRows[i].item.Kind {
+		case "revision":
+			redactSummary(decodedRows[i].item.Revision, decodedRows[i].articleIDs, suppressedArticles)
+			items = append(items, decodedRows[i].item)
+		case "relation":
+			redactRelationEvent(decodedRows[i].item.Relation, suppressedStories)
+			items = append(items, decodedRows[i].item)
+		}
+	}
+	if len(progress) > 0 {
+		last := progress[len(progress)-1]
 		// An anchor older than retention is useful to display, but a cursor
 		// starting before the retained window would be rejected next time.
 		// Only hand it back when another page actually exists.
 		if page.HasMore || !last.recordedAt.Before(time.Now().UTC().Add(-r.retention)) {
 			page.NextCursor = encodeCursor(last.recordedAt, last.kind, last.seq)
 		}
+	} else if !cur.at.IsZero() {
+		page.NextCursor = encodeCursor(cur.at, cur.kind, cur.seq)
 	}
 	page.Available = true
 	page.Items = items
 	return page, nil
+}
+
+func keys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for value := range set {
+		out = append(out, value)
+	}
+	return out
+}
+
+func (r *Reader) suppressedIDs(ctx context.Context, ids []string) (map[string]bool, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `SELECT article_id FROM wire_time_suppression WHERE article_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// allSuppressedStories returns stories whose current retained source articles
+// are all suppressed. A story without article rows is not treated as
+// suppressed because there is no source evidence to evaluate.
+func (r *Reader) allSuppressedStories(ctx context.Context, ids []string) (map[string]bool, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+SELECT a.story_id,
+       count(*) AS total,
+       count(*) FILTER (WHERE sup.article_id IS NOT NULL) AS suppressed
+FROM articles a
+LEFT JOIN wire_time_suppression sup ON sup.article_id = a.id
+WHERE a.story_id = ANY($1)
+GROUP BY a.story_id`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		var total, suppressed int64
+		if err := rows.Scan(&id, &total, &suppressed); err != nil {
+			return nil, err
+		}
+		if total > 0 && total == suppressed {
+			out[id] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func redactSummary(summary *RevisionSummary, articleIDs []string, suppressed map[string]bool) {
+	if summary == nil || len(articleIDs) == 0 {
+		return
+	}
+	count := 0
+	for _, id := range articleIDs {
+		if suppressed[id] {
+			count++
+		}
+	}
+	if count == 0 {
+		return
+	}
+	summary.Redacted = true
+	if count == len(articleIDs) {
+		summary.RedactionReason = "all captured sources are currently suppressed"
+		summary.Title = ""
+		summary.TitleSource = "suppressed"
+		summary.BriefSource = "suppressed"
+		summary.PrimaryPlace = ""
+		summary.Changes = Changes{Redacted: true, Truncated: true}
+		return
+	}
+	summary.RedactionReason = "some sources are currently suppressed; content derived from them is withheld"
+	summary.Title = ""
+	summary.TitleSource = "suppressed"
+	if summary.BriefSource != "" && summary.BriefSource != "none" {
+		summary.BriefSource = "suppressed"
+	}
+	summary.Changes.Redacted = true
+	added := summary.Changes.SourcesAdded[:0]
+	for _, article := range summary.Changes.SourcesAdded {
+		if !suppressed[article.ID] {
+			added = append(added, article)
+		}
+	}
+	summary.Changes.SourcesAdded = added
+	removed := summary.Changes.SourcesRemoved[:0]
+	for _, article := range summary.Changes.SourcesRemoved {
+		if !suppressed[article.ID] {
+			removed = append(removed, article)
+		}
+	}
+	summary.Changes.SourcesRemoved = removed
+}
+
+func redactRelationEvent(event *RelationEvent, suppressedStories map[string]bool) {
+	if event == nil {
+		return
+	}
+	if suppressedStories[event.StoryA] || suppressedStories[event.StoryB] {
+		event.StoryATitle = ""
+		event.StoryBTitle = ""
+		event.LabelsPartial = true
+		event.Redacted = true
+	}
 }
 
 // Detail returns one immutable revision, its snapshot and relationship state
@@ -241,11 +458,20 @@ func (r *Reader) Detail(ctx context.Context, storyID, revisionRaw string) (Detai
 	if err != nil {
 		return unavailableDetail(detail, err), nil
 	}
-	suppressed, err := r.suppressedArticles(ctx, snapshot.Articles)
+	articleIDs := make([]string, 0, len(snapshot.Articles))
+	for _, article := range snapshot.Articles {
+		articleIDs = append(articleIDs, article.ID)
+	}
+	suppressed, err := r.suppressedIDs(ctx, articleIDs)
 	if err != nil {
 		return unavailableDetail(detail, err), nil
 	}
-	if len(suppressed) > 0 {
+	allSuppressed := len(articleIDs) > 0 && len(suppressed) == len(articleIDs)
+	anySuppressed := len(suppressed) > 0
+	redactSummary(&summary, articleIDs, suppressed)
+	if anySuppressed {
+		detail.Redacted = true
+		detail.RedactionReason = "current source suppression applies to this retained revision"
 		filtered := snapshot.Articles[:0]
 		for _, article := range snapshot.Articles {
 			if suppressed[article.ID] {
@@ -254,10 +480,54 @@ func (r *Reader) Detail(ctx context.Context, storyID, revisionRaw string) (Detai
 			filtered = append(filtered, article)
 		}
 		snapshot.Articles = filtered
+		if allSuppressed {
+			detail.RedactionReason = "all captured sources are currently suppressed; title, brief and derived evidence are withheld"
+			snapshot.Title = ""
+			snapshot.TitleSource = "suppressed"
+			snapshot.Brief = ""
+			snapshot.BriefSource = "suppressed"
+			snapshot.Category = 0
+			snapshot.CategoryBackend = ""
+			snapshot.CategoryConfidence = 0
+			snapshot.PrimaryLoc = ""
+			snapshot.PlaceBackend = ""
+			snapshot.Locations = nil
+		} else {
+			detail.RedactionReason = "some sources are currently suppressed; content derived from them is withheld"
+			snapshot.Title = ""
+			snapshot.TitleSource = "suppressed"
+			snapshot.Brief = ""
+			snapshot.BriefSource = "suppressed"
+		}
 	}
 	relationships, relationsTruncated, err := r.relationshipsAsOf(ctx, storyID, recordedAt)
 	if err != nil {
 		return unavailableDetail(detail, err), nil
+	}
+	relationshipStories := map[string]bool{storyID: true}
+	for _, relationship := range relationships {
+		if relationship.StoryA != "" {
+			relationshipStories[relationship.StoryA] = true
+		}
+		if relationship.StoryB != "" {
+			relationshipStories[relationship.StoryB] = true
+		}
+	}
+	suppressedStories, err := r.allSuppressedStories(ctx, keys(relationshipStories))
+	if err != nil {
+		return unavailableDetail(detail, err), nil
+	}
+	for i := range relationships {
+		relationship := &relationships[i]
+		if suppressedStories[relationship.StoryA] || suppressedStories[relationship.StoryB] {
+			relationship.RelatedTitle = ""
+			relationship.LabelAvailable = false
+			relationship.Redacted = true
+			detail.Redacted = true
+			if detail.RedactionReason == "" {
+				detail.RedactionReason = "a related story is currently suppressed; its captured label is withheld"
+			}
+		}
 	}
 	storyPresent = r.storyExists(ctx, storyID)
 	detail.Available = true
@@ -370,34 +640,12 @@ LIMIT 1001`, storyID, at)
 	return out, truncated, nil
 }
 
-func (r *Reader) suppressedArticles(ctx context.Context, articles []SnapshotArticle) (map[string]bool, error) {
-	if len(articles) == 0 {
-		return nil, nil
-	}
-	ids := make([]string, 0, len(articles))
-	for _, article := range articles {
-		ids = append(ids, article.ID)
-	}
-	rows, err := r.pool.Query(ctx, `SELECT article_id FROM wire_time_suppression WHERE article_id = ANY($1)`, ids)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out[id] = true
-	}
-	return out, rows.Err()
-}
-
 func (r *Reader) coverage(ctx context.Context, storyID string, storyPresent bool) Coverage {
 	coverage := Coverage{
-		RetentionHours: int(r.retention.Hours()),
-		StoryPresent:   storyPresent,
+		RetentionHours:        int(r.retention.Hours()),
+		StoryPresent:          storyPresent,
+		ReadConsistency:       "bounded",
+		ReadConsistencyReason: "pages use a strict recorded-time keyset plus a bounded five-second/ten-event late-commit recheck; concurrent commits outside that window are not claimed as complete",
 	}
 	var earliest *time.Time
 	var hasBaseline bool

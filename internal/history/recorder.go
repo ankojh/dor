@@ -143,15 +143,19 @@ RETURNING last_revision`, storyID).Scan(&revision); err != nil {
 	if err != nil {
 		return fmt.Errorf("history: encode snapshot %s: %w", storyID, err)
 	}
+	articleIDs := make([]string, 0, len(snapshot.Articles))
+	for _, article := range snapshot.Articles {
+		articleIDs = append(articleIDs, article.ID)
+	}
 	if _, err := tx.Exec(ctx, `
 INSERT INTO story_revisions (
     story_id, revision, id, schema_version, kind, baseline, recorded_at,
-    observed_at, content_hash, summary, snapshot, partial, partial_reason
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13)
+    observed_at, content_hash, summary, snapshot, article_ids, partial, partial_reason
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14)
 ON CONFLICT (story_id, revision) DO NOTHING`,
 		storyID, revision, revisionID, SchemaVersion, kind,
 		summary.Baseline, recordedAt, observedAt, hash, string(summaryJSON),
-		string(snapshotJSON), partial, partialReason,
+		string(snapshotJSON), articleIDs, partial, partialReason,
 	); err != nil {
 		return fmt.Errorf("history: insert revision %s/%d: %w", storyID, revision, err)
 	}

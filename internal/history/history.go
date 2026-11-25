@@ -28,14 +28,16 @@ var (
 
 // Coverage explains what retained history can and cannot answer.
 type Coverage struct {
-	Available      bool   `json:"available"`
-	Reason         string `json:"reason,omitempty"`
-	CaptureStart   int64  `json:"capture_start,omitempty"`
-	RetentionHours int    `json:"retention_hours"`
-	Baseline       bool   `json:"baseline"`
-	StoryPresent   bool   `json:"story_present"`
-	Partial        bool   `json:"partial"`
-	PartialReason  string `json:"partial_reason,omitempty"`
+	Available             bool   `json:"available"`
+	Reason                string `json:"reason,omitempty"`
+	CaptureStart          int64  `json:"capture_start,omitempty"`
+	RetentionHours        int    `json:"retention_hours"`
+	Baseline              bool   `json:"baseline"`
+	StoryPresent          bool   `json:"story_present"`
+	Partial               bool   `json:"partial"`
+	PartialReason         string `json:"partial_reason,omitempty"`
+	ReadConsistency       string `json:"read_consistency"`
+	ReadConsistencyReason string `json:"read_consistency_reason,omitempty"`
 }
 
 // SnapshotArticle is bounded source membership captured at revision time. It
@@ -100,6 +102,7 @@ type Changes struct {
 	SourcesAdded       []SnapshotArticle `json:"sources_added,omitempty"`
 	SourcesRemoved     []SnapshotArticle `json:"sources_removed,omitempty"`
 	Truncated          bool              `json:"truncated,omitempty"`
+	Redacted           bool              `json:"redacted,omitempty"`
 }
 
 // RevisionSummary is the bounded list representation of one revision.
@@ -119,6 +122,8 @@ type RevisionSummary struct {
 	SourceCount     int        `json:"source_count"`
 	PrimaryPlace    string     `json:"primary_place,omitempty"`
 	Changes         Changes    `json:"changes"`
+	Redacted        bool       `json:"redacted,omitempty"`
+	RedactionReason string     `json:"redaction_reason,omitempty"`
 }
 
 // TimelineItem is either a story revision or a relationship lifecycle event.
@@ -145,6 +150,7 @@ type RelationEvent struct {
 	Unverified    bool       `json:"unverified"`
 	ObservedAt    *time.Time `json:"observed_at,omitempty"`
 	RecordedAt    time.Time  `json:"recorded_at"`
+	Redacted      bool       `json:"redacted,omitempty"`
 }
 
 // Relationship is the relationship state as of one selected revision.
@@ -162,6 +168,7 @@ type Relationship struct {
 	Unverified     bool       `json:"unverified"`
 	ObservedAt     *time.Time `json:"observed_at,omitempty"`
 	RecordedAt     time.Time  `json:"recorded_at"`
+	Redacted       bool       `json:"redacted,omitempty"`
 }
 
 // Page is one retained history page in ascending recorded order.
@@ -174,6 +181,8 @@ type Page struct {
 	Items         []TimelineItem `json:"items"`
 	NextCursor    string         `json:"next_cursor,omitempty"`
 	HasMore       bool           `json:"has_more"`
+	OverlapMS     int64          `json:"overlap_ms"`
+	RecheckLimit  int            `json:"late_recheck_limit"`
 	CursorExpired bool           `json:"cursor_expired,omitempty"`
 }
 
@@ -192,4 +201,6 @@ type Detail struct {
 	Partial                bool            `json:"partial"`
 	PartialReason          string          `json:"partial_reason,omitempty"`
 	StoryPresent           bool            `json:"story_present"`
+	Redacted               bool            `json:"redacted,omitempty"`
+	RedactionReason        string          `json:"redaction_reason,omitempty"`
 }

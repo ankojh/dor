@@ -254,7 +254,9 @@ what changed next?” It is not a replay of the source event, a causal chain, or
 claim about when an event happened. Migrations `0013_story_history` add
 `story_revisions` (per-story immutable snapshots with content hashes),
 `story_revision_heads` (monotonic per-story revision numbers) and
-`story_relation_events` (pair lifecycle including removals).
+`story_relation_events` (pair lifecycle including removals). Migration
+`0014_story_history_suppression` adds the revision source-membership array used
+for serving-time redaction.
 
 Writes are atomic with the business transition:
 
@@ -280,8 +282,26 @@ silently claiming completeness. They store public article title/URL/source,
 publication time, story title/brief/provenance, category/place provenance and
 captured relationship labels. They never store article bodies, prompts, model
 responses, vectors, credentials or private alert content. Current
-`wire_time_suppression` is applied when reading old snapshots, so a later
-suppression also removes the article from historical membership.
+`wire_time_suppression` is applied when reading old snapshots and list
+summaries, not just the source list. Serving-time redaction is conservative:
+
+- If every captured source is currently suppressed, title, brief, category,
+  place/derived evidence, change summaries, source membership and relationship
+  endpoint labels are withheld; `redacted`/`redaction_reason` says why.
+- If some sources are suppressed, generated/editor-derived title or brief text
+  is withheld because its contribution cannot be separated; change summary
+  source entries for suppressed articles are removed and marked `redacted`.
+- Relationship labels are withheld when either endpoint story is currently
+  fully suppressed. Captured labels are never replaced with today's title.
+- The persisted revision remains immutable. Redaction is a serving policy and
+  never regenerates a brief or edits history.
+
+History pagination uses a strict `(recorded_at, kind, seq)` keyset plus a
+bounded five-second/ten-event late-commit recheck (`overlap_ms`,
+`late_recheck_limit`). This is a bounded catch-up contract, not proof of
+lossless delivery: concurrent commits outside that window are reported through
+`coverage.read_consistency`/`read_consistency_reason` as bounded. Clients
+deduplicate repeated revision/event ids.
 
 Three clocks remain distinct: article `published_at` (source), story
 `first_seen`/`updated_at` (Dor observation/assignment when known), and revision
@@ -301,9 +321,10 @@ Read API (no-store, three-second deadline, existing guards):
 - `GET /api/stories/{id}/history?cursor=&limit=` returns an ascending unified
   timeline of `revision` and `relation` items, `next_cursor`, `has_more`,
   coverage (availability/reason, capture start, retention, baseline,
-  story presence, partial reason) and distinct `story_not_found`,
-  `invalid cursor`, `410 expired cursor` and `cursor_expired` states. Default
-  page size 50, maximum 200.
+  story presence, partial reason, bounded `read_consistency`),
+  `overlap_ms`/`late_recheck_limit`, redacted summaries, and distinct
+  `story_not_found`, `invalid cursor`, `410 expired cursor` and
+  `cursor_expired` states. Default page size 50, maximum 200.
 - `GET /api/stories/{id}/history/{revision}` returns the immutable revision
   summary, the self-contained snapshot with current suppression applied, and
   relationship state as of that revision's `recorded_at`. It also exposes

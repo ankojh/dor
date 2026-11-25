@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 )
 
@@ -200,10 +202,11 @@ type job struct {
 // Base is the shared implementation of Agent. Concrete agents supply a
 // Spec.Handle (consumer) or Spec.Produce (scheduled producer).
 type Base struct {
-	spec    Spec
-	bus     *bus.Bus
-	metrics *Metrics
-	log     *slog.Logger
+	spec     Spec
+	bus      *bus.Bus
+	metrics  *Metrics
+	log      *slog.Logger
+	activity activity.Recorder
 
 	consumer         jetstream.Consumer
 	cc               jetstream.ConsumeContext
@@ -358,6 +361,128 @@ func filtersForSpec(spec Spec) []string {
 
 // Name implements Agent.
 func (a *Base) Name() string { return a.spec.Name }
+
+// SetActivity attaches the process-wide durable activity recorder. It is
+// called before Start and does not change handler acknowledgement semantics:
+// a failed or dropped activity event never fails ingestion.
+func (a *Base) SetActivity(rec activity.Recorder) {
+	a.mu.Lock()
+	a.activity = rec
+	a.mu.Unlock()
+}
+
+func (a *Base) activityRecorder() activity.Recorder {
+	a.mu.Lock()
+	rec := a.activity
+	a.mu.Unlock()
+	return rec
+}
+
+// RecordSemantic records an asynchronous stage result that the generic handler
+// lifecycle cannot observe. Callers supply only facts the executed path knows;
+// absent fields stay empty.
+func (a *Base) RecordSemantic(event activity.Event) {
+	rec := a.activityRecorder()
+	if rec == nil {
+		return
+	}
+	event.Stage = a.spec.Name
+	if event.Kind == "" {
+		event.Kind = activity.KindSemantic
+	}
+	if event.OccurredAt.IsZero() {
+		event.OccurredAt = time.Now().UTC()
+	}
+	if event.ID == "" {
+		event.ID = activity.EntityID(event.Stage, event.CanonicalArticleID+event.StoryID, event.ReasonCode)
+	}
+	rec.Record(event)
+}
+
+// startActivityAttempt records the observed start of one handler attempt.
+// Producer agents are poll loops, not per-report work, so they are not
+// recorded as report attempts.
+func (a *Base) startActivityAttempt(in *Message, attempt int, delivery uint64) {
+	if a.spec.Producer {
+		return
+	}
+	rec := a.activityRecorder()
+	if rec == nil {
+		return
+	}
+	event := activity.Event{
+		Stage:          a.spec.Name,
+		Kind:           activity.KindAttemptStarted,
+		Outcome:        activity.OutcomeRunning,
+		OccurredAt:     time.Now().UTC(),
+		InputMessageID: in.ID(),
+		InputSubject:   in.Subject,
+		StreamDomain:   streamDomain(in.Subject),
+		StreamSequence: in.StreamSequence,
+		Delivery:       delivery,
+		Attempt:        attempt,
+	}
+	articleID := in.ArticleID()
+	if a.spec.Name == NormalizerDurable {
+		event.RawArticleID = articleID
+	} else {
+		event.CanonicalArticleID = articleID
+	}
+	event.ID = activity.DeterministicID(rec.InstanceID(), event.Stage, event.InputMessageID, attempt, delivery, event.Kind)
+	rec.Record(event)
+}
+
+// finishActivityAttempt records the observed outcome of one handler attempt.
+// A handler's semantic observation is merged only when it came from the same
+// attempt context. An attempt whose process exits before this call remains
+// running until retention removes it, never silently completed.
+func (a *Base) finishActivityAttempt(in *Message, attempt int, delivery uint64, started time.Time, obs *activity.Observation, outcome activity.Outcome, reason string) {
+	if a.spec.Producer {
+		return
+	}
+	rec := a.activityRecorder()
+	if rec == nil {
+		return
+	}
+	fields, override := obs.Snapshot()
+	if override != "" {
+		outcome = override
+	}
+	duration := time.Since(started).Milliseconds()
+	fields.Stage = a.spec.Name
+	fields.Kind = activity.KindAttemptFinished
+	fields.Outcome = outcome
+	fields.OccurredAt = time.Now().UTC()
+	fields.InputMessageID = in.ID()
+	fields.InputSubject = in.Subject
+	fields.StreamDomain = streamDomain(in.Subject)
+	fields.StreamSequence = in.StreamSequence
+	fields.Delivery = delivery
+	fields.Attempt = attempt
+	fields.DurationMS = &duration
+	if fields.CanonicalArticleID == "" {
+		articleID := in.ArticleID()
+		if a.spec.Name == NormalizerDurable {
+			if fields.RawArticleID == "" {
+				fields.RawArticleID = articleID
+			}
+		} else {
+			fields.CanonicalArticleID = articleID
+		}
+	}
+	if fields.ReasonCode == "" {
+		fields.ReasonCode = reason
+	}
+	fields.ID = activity.DeterministicID(rec.InstanceID(), fields.Stage, fields.InputMessageID, attempt, delivery, fields.Kind)
+	rec.Record(fields)
+}
+
+func streamDomain(subject string) string {
+	if i := strings.LastIndexByte(subject, '.'); i > 0 {
+		return subject[:i]
+	}
+	return subject
+}
 
 // Running reports whether the consumer or producer loop is active.
 func (a *Base) Running() bool { return a.running.Load() && !a.stopped.Load() }
@@ -959,10 +1084,14 @@ func (a *Base) handleMessage(runCtx, handlerCtx context.Context, msg jetstream.M
 		attempt := 0
 		for {
 			attemptStart = time.Now()
-			hErr := a.invoke(handlerCtx, in, out)
+			attempt++
+			attemptCtx, obs := activity.WithObservation(handlerCtx)
+			a.startActivityAttempt(in, attempt, md.NumDelivered)
+			hErr := a.invoke(attemptCtx, in, out)
 			outcomeKind, cause := classify(hErr)
 			if hErr == nil {
 				finish(OutcomeOK)
+				a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeCompleted, "")
 				if err := msg.Ack(); err != nil {
 					metrics.errors.WithLabelValues(name).Inc()
 					failSpan(span, err)
@@ -975,16 +1104,21 @@ func (a *Base) handleMessage(runCtx, handlerCtx context.Context, msg jetstream.M
 				metrics.errors.WithLabelValues(name).Inc()
 				failSpan(span, cause)
 				if a.terminateWithDLQ(handlerCtx, msg, in, cause) {
+					a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeTerminalFailure, "handler_terminal")
 					return
 				}
-				attempt++
+				a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeRetrying, "dlq_write_failed")
 				_ = msg.NakWithDelay(a.retryDelay(uint64(attempt)))
 				return
 			}
-			attempt++
 			metrics.errors.WithLabelValues(name).Inc()
 			finish(OutcomeRetry)
 			failSpan(span, cause)
+			retryOutcome := activity.OutcomeRetrying
+			if runCtx.Err() != nil || handlerCtx.Err() != nil {
+				retryOutcome = activity.OutcomeInterrupted
+			}
+			a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, retryOutcome, "handler_retry")
 			a.log.Warn("ordered handler retrying", "subject", in.Subject, "msg_id", in.ID(), "attempt", attempt, "err", cause)
 			select {
 			case <-runCtx.Done():
@@ -994,10 +1128,15 @@ func (a *Base) handleMessage(runCtx, handlerCtx context.Context, msg jetstream.M
 		}
 	}
 
-	hErr := a.invoke(handlerCtx, in, out)
+	attempt := 1
+	attemptStart = time.Now()
+	attemptCtx, obs := activity.WithObservation(handlerCtx)
+	a.startActivityAttempt(in, attempt, md.NumDelivered)
+	hErr := a.invoke(attemptCtx, in, out)
 	outcomeKind, cause := classify(hErr)
 	if hErr == nil {
 		finish(OutcomeOK)
+		a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeCompleted, "")
 		if err := msg.Ack(); err != nil {
 			metrics.errors.WithLabelValues(name).Inc()
 			failSpan(span, err)
@@ -1010,12 +1149,19 @@ func (a *Base) handleMessage(runCtx, handlerCtx context.Context, msg jetstream.M
 	if outcomeKind == outcomeTerminal {
 		finish(OutcomeTerminal)
 		if a.terminateWithDLQ(handlerCtx, msg, in, cause) {
+			a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeTerminalFailure, "handler_terminal")
 			return
 		}
+		a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, activity.OutcomeRetrying, "dlq_write_failed")
 		_ = msg.NakWithDelay(a.retryDelay(md.NumDelivered))
 		return
 	}
 	finish(OutcomeRetry)
+	retryOutcome := activity.OutcomeRetrying
+	if runCtx.Err() != nil || handlerCtx.Err() != nil {
+		retryOutcome = activity.OutcomeInterrupted
+	}
+	a.finishActivityAttempt(in, attempt, md.NumDelivered, attemptStart, obs, retryOutcome, "handler_retry")
 	a.log.Warn("handler retrying", "subject", in.Subject, "msg_id", in.ID(), "attempt", md.NumDelivered, "err", cause)
 	_ = msg.NakWithDelay(a.retryDelay(md.NumDelivered))
 }

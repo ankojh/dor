@@ -12,6 +12,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/pb/dorv1"
@@ -168,6 +169,11 @@ type publisherAgent struct {
 }
 
 func (p *publisherAgent) Name() string { return p.name }
+func (p *publisherAgent) SetActivity(rec activity.Recorder) {
+	for _, b := range []*Base{p.enrich, p.story, p.alert} {
+		b.SetActivity(rec)
+	}
+}
 
 func (p *publisherAgent) Start(ctx context.Context) error {
 	if !p.started.CompareAndSwap(false, true) {

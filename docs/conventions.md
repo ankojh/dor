@@ -128,6 +128,8 @@ Every flag has a `DOR_*` fallback. An explicit flag wins.
 | `--supervisor-alarm-for` | `DOR_SUPERVISOR_ALARM_FOR` | `1m` |
 | `--supervisor-max-concurrency` | `DOR_SUPERVISOR_MAX_CONCURRENCY` | `32` |
 | `--supervisor-restart-min` / `--supervisor-restart-max` | `DOR_SUPERVISOR_RESTART_MIN` / `_MAX` | `5s` / `5m` |
+| `--activity-enabled` | `DOR_ACTIVITY_ENABLED` | `true` (requires the database backend) |
+| `--activity-retention` | `DOR_ACTIVITY_RETENTION` | `168h` (seven days) |
 
 The full Supervisor flag list and production split-process commands are in
 [operations.md](operations.md).
@@ -163,6 +165,80 @@ only the agents it runs; the gateway/publisher process serves the primary
 `http://127.0.0.1:8080/ops`, and every other process serves the same page on its
 own admin address. There is no cross-process replica controller in this build.
 See [operations.md](operations.md) for the production profile.
+
+## Processing activity
+
+Durable per-report activity answers "what actually happened to this report?"
+It is additive evidence, not business state and not a replacement for `/metrics`
+or `/ops` (both aggregate and process-local). Events live in Postgres
+(`processing_events`, migration `0012_processing_activity`) so every pipeline
+process can contribute and a gateway-only process can read the shared history.
+
+Capture is bounded and asynchronous. The recorder keeps at most 4096 queued
+events, flushes every 500 ms or 100 rows, and drops events rather than slowing
+ingestion. Drops, write failures and queue depth are reported through coverage;
+a recent HTTP response does not prove that a source pipeline is working.
+Disabling activity (`DOR_ACTIVITY_ENABLED=false`) or running without Postgres
+leaves ingestion unchanged, and the API reports unavailable/partial coverage
+rather than inventing success.
+
+What is captured:
+
+- Handler attempt start and finish for consumer stages: `normalize`,
+  `classify`, `plot`, `embed`, `cluster`, `relation`, `editor`,
+  `publisher-enrich`, `publisher-story`, `publisher-alert`,
+  `matcher-articles`, `matcher-stories`, `notifier` and `echo`.
+- Real normalized/dropped/deduplicated dispositions, category/place/vector
+  results, story assignment, committed relation add/update/remove, and actual
+  editor results where the executed path observed them.
+- Attempt identity includes the input message, stream domain/sequence,
+  delivery and in-handler attempt, so a failure followed by a retry keeps both
+  attempts and redeliveries do not duplicate semantic completions.
+- Semantic relation/editor work is recorded only after its commit/publish
+  point. A start without a finish (for example a process crash) stays
+  `running` until retention removes it; it is never relabelled successful.
+
+What is not captured: fetcher poll loops (RSS, GDELT, hazard) and notifier
+delivery loops are aggregate producers, not per-report work. A batched
+embedding/publisher operation is not attributed to an individual report
+without a concrete per-report result. Earlier work performed before activity
+capture started has no history; coverage explains that boundary.
+
+Privacy allowlist: events store IDs, stages, subjects, stream coordinates,
+delivery/attempt counters, measured durations, public article title/URL/source,
+backend/model provenance, structured reason codes and a bounded scalar summary
+(category, disposition flags, counts, confidence/strength, join/type/direction,
+place/precision). Free-form `summary` keys are dropped at write time. Raw
+article bodies, prompts, model responses, hidden reasoning, credentials,
+headers, stack traces, local paths and notification content are never stored.
+Strings and result sets are length- and limit-bounded.
+
+Retention defaults to seven days and is configurable with
+`--activity-retention` / `DOR_ACTIVITY_RETENTION`. The recorder prunes every ten
+minutes in batches of up to 5000 rows (at most 20 batches per tick), so
+retention does not require a table-wide scan. A cursor older than the retained
+window is rejected with `410 Gone`; clients resynchronize from a fresh page.
+
+Read API (no-store, three-second deadline, existing host/origin/session/rate
+guards):
+
+- `GET /api/activity` accepts `stage`, `outcome`, `article`, `story`, `q`
+  (title search, max 80 chars), `since`/`until` (RFC3339), opaque `cursor` and
+  `limit` (default 50, maximum 200). Stage/outcome filters are allowlisted;
+  malformed filters and cursors are rejected. Results are ascending by
+  `(committed_at, id)` with a five-second overlap; clients deduplicate by event
+  `id`. The response carries `server_time`, coverage, `next_cursor` and
+  `has_more`.
+- `GET /api/activity/articles/{id}` returns identity aliases, observed attempt
+  events and semantic results for one raw or canonical article (default 200,
+  maximum 500 events).
+- `GET /api/activity/stories/{id}` returns the story's related events (default
+  300, maximum 500).
+
+Coverage includes availability and reason, capture start, retention hours,
+recorder enabled/reason, queue depth, dropped/write-error counts and a partial
+reason. Recorder counters describe the process serving the request; events
+from split processes are still shared through Postgres.
 
 ## Subjects
 

@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ankojh/dor/config"
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/budget"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/decide"
@@ -165,6 +166,10 @@ type relationAgent struct {
 }
 
 func (r *relationAgent) Name() string { return r.name }
+func (r *relationAgent) SetActivity(rec activity.Recorder) {
+	r.base.SetActivity(rec)
+	r.core.record = r.base.RecordSemantic
+}
 
 func (r *relationAgent) Start(ctx context.Context) error {
 	if !r.started.CompareAndSwap(false, true) {
@@ -361,10 +366,11 @@ type relationLink struct {
 }
 
 type relationCore struct {
-	bus *bus.Bus
-	log *slog.Logger
-	cfg RelationConfig
-	now func() time.Time
+	bus    *bus.Bus
+	log    *slog.Logger
+	cfg    RelationConfig
+	now    func() time.Time
+	record func(activity.Event)
 
 	kvOnce sync.Once
 	kv     jetstream.KeyValue
@@ -2214,7 +2220,11 @@ func (c *relationCore) applyPairOutput(ctx context.Context, key string, rec *rel
 		c.links[pairKey(link.A, link.B)] = &relationLink{link: &link, publishedStrength: float64(link.Strength), generation: pairRecordGeneration(rec)}
 		c.mu.Unlock()
 		c.invalidateLinkText(ctx, link.A, link.B)
-		return c.markPairPublished(ctx, key, rec, rev)
+		if err := c.markPairPublished(ctx, key, rec, rev); err != nil {
+			return err
+		}
+		c.observePair(rec, &link, false)
+		return nil
 	default:
 		return fmt.Errorf("relation: unknown pair outcome %q", rec.Outcome)
 	}
@@ -2287,7 +2297,44 @@ func (c *relationCore) applyPairRemoval(ctx context.Context, key string, rec *re
 	}
 	c.dropLocalLink(a, b)
 	c.invalidateLinkText(ctx, a, b)
-	return c.markPairPublished(ctx, key, rec, rev)
+	if err := c.markPairPublished(ctx, key, rec, rev); err != nil {
+		return err
+	}
+	c.observePair(rec, nil, true)
+	return nil
+}
+
+// observePair records a committed relation projection. It runs only after the
+// pair generation is marked published, so a failed or interrupted projection
+// is never reported as an observed link.
+func (c *relationCore) observePair(rec *relationPairRecord, link *dorv1.Link, removed bool) {
+	if c.record == nil || rec == nil {
+		return
+	}
+	generation := pairRecordGeneration(rec)
+	reason := "link_added"
+	if removed {
+		reason = "link_removed"
+	}
+	summary := map[string]any{"remove": removed}
+	if link != nil && !removed {
+		summary["type"] = link.Type.String()
+		summary["direction"] = link.Dir.String()
+		summary["confidence"] = link.Confidence
+		summary["strength"] = link.Strength
+		summary["unverified"] = link.Unverified
+	}
+	c.record(activity.Event{
+		ID:             activity.EntityID(RelationAgentName, rec.A+"|"+rec.B, fmt.Sprintf("%d|%s", generation, reason)),
+		Kind:           activity.KindSemantic,
+		Outcome:        activity.OutcomeCompleted,
+		OccurredAt:     c.now().UTC(),
+		StoryID:        rec.A,
+		RelatedStoryID: rec.B,
+		PairGeneration: generation,
+		ReasonCode:     reason,
+		Summary:        summary,
+	})
 }
 
 func relationLinkSinkRecord(link *dorv1.Link, generation uint64) store.LinkRecord {

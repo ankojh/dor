@@ -19,6 +19,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/pb/dorv1"
 )
@@ -182,6 +183,9 @@ type embedder struct {
 }
 
 func (e *embedder) Name() string { return e.base.Name() }
+func (e *embedder) SetActivity(rec activity.Recorder) {
+	e.base.SetActivity(rec)
+}
 func (e *embedder) Consume(ctx context.Context) error {
 	return e.base.Consume(ctx)
 }
@@ -236,12 +240,31 @@ func (e *embedder) handle(ctx context.Context, msg *Message, out *Emitter) error
 	}
 	select {
 	case e.in <- &article:
+		activity.Annotate(ctx, activity.Event{
+			CanonicalArticleID: article.Id,
+			Title:              article.Title,
+			URL:                article.Url,
+			SourceID:           article.SourceId,
+			ReasonCode:         "batch_queued",
+			Summary:            map[string]any{"disposition": "queued_for_batch"},
+		})
 		return nil
 	default:
 		vec := fallbackVector(article.GetTitle() + " " + article.GetLede())
 		if err := e.publishWith(out, ctx, &article, vec, "hash-384-v1", true); err != nil {
 			return err
 		}
+		activity.Annotate(ctx, activity.Event{
+			CanonicalArticleID: article.Id,
+			Title:              article.Title,
+			URL:                article.Url,
+			SourceID:           article.SourceId,
+			Backend:            "hash",
+			Model:              "hash-384-v1",
+			ReasonCode:         "queue_full_fallback",
+			Summary:            map[string]any{"degraded": true},
+		})
+		activity.Observe(ctx).SetOutcome(activity.OutcomeCompletedWithFallback)
 		return nil
 	}
 }
@@ -285,9 +308,11 @@ func (e *embedder) processBatch(ctx context.Context, batch []*dorv1.Article) {
 		text := article.GetTitle() + "\n" + article.GetLede()
 		key := embedKey(text)
 		if vec, ok := e.cacheGet(key); ok {
-			if err := e.publish(ctx, article, vec, "bge-small-en-v1.5", false); err != nil {
+			err := e.publish(ctx, article, vec, "bge-small-en-v1.5", false)
+			if err != nil {
 				e.log.Warn("embed: publish cached", "article_id", article.Id, "err", err)
 			}
+			e.observe(article, "bge-small-en-v1.5", false, true, err)
 			continue
 		}
 		need = append(need, missing{article: article, text: text, key: key})
@@ -326,10 +351,53 @@ func (e *embedder) processBatch(ctx context.Context, batch []*dorv1.Article) {
 			vec = vectors[i]
 			e.cachePut(m.key, vec)
 		}
-		if perr := e.publish(ctx, m.article, vec, model, degraded); perr != nil {
+		perr := e.publish(ctx, m.article, vec, model, degraded)
+		if perr != nil {
 			e.log.Warn("embed: publish", "article_id", m.article.Id, "err", perr)
 		}
+		e.observe(m.article, model, degraded, false, perr)
 	}
+}
+
+// observe records the actual result of the batch embedding path. A batched
+// operation is reported per article only because the executed path produced a
+// concrete vector and publish result for that article.
+func (e *embedder) observe(article *dorv1.Article, model string, degraded, cached bool, publishErr error) {
+	if article == nil || article.Id == "" {
+		return
+	}
+	outcome := activity.OutcomeCompleted
+	reason := ""
+	backend := "tei"
+	switch {
+	case publishErr != nil:
+		outcome = activity.OutcomeTerminalFailure
+		reason = "publish_failed"
+	case degraded:
+		outcome = activity.OutcomeCompletedWithFallback
+		reason = "hash_fallback"
+		backend = "hash"
+	case cached:
+		reason = "cache"
+		backend = "cache"
+	}
+	e.base.RecordSemantic(activity.Event{
+		ID:                 activity.EntityID(EmbedDurable, article.Id, fmt.Sprintf("%s|%t|%t", model, degraded, cached)),
+		Kind:               activity.KindSemantic,
+		Outcome:            outcome,
+		OccurredAt:         time.Now().UTC(),
+		CanonicalArticleID: article.Id,
+		Title:              article.Title,
+		URL:                article.Url,
+		SourceID:           article.SourceId,
+		Backend:            backend,
+		Model:              model,
+		ReasonCode:         reason,
+		Summary: map[string]any{
+			"degraded": degraded,
+			"cache":    cached,
+		},
+	})
 }
 
 func (e *embedder) publish(ctx context.Context, article *dorv1.Article, vec []float32, model string, degraded bool) error {

@@ -10,7 +10,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
+	"github.com/ankojh/dor/internal/live"
 	"github.com/ankojh/dor/internal/pb/dorv1"
 	"github.com/ankojh/dor/internal/textsvc"
 )
@@ -62,13 +64,20 @@ func NewEditor(b *bus.Bus, metrics *Metrics, log *slog.Logger, cfg EditorConfig)
 }
 
 type editorCore struct {
-	log *slog.Logger
-	cfg EditorConfig
-	now func() time.Time
+	log    *slog.Logger
+	cfg    EditorConfig
+	now    func() time.Time
+	record func(activity.Event)
 
 	mu      sync.Mutex
 	pending map[string]time.Time
 	work    chan string
+}
+
+func (c *editorCore) recordEvent(event activity.Event) {
+	if c.record != nil {
+		c.record(event)
+	}
 }
 
 func (c *editorCore) schedule(id string) {
@@ -119,9 +128,40 @@ func (c *editorCore) worker(ctx context.Context) {
 			if c.cfg.Text == nil {
 				continue
 			}
-			if _, ok := c.cfg.Text.GenerateStory(ctx, id); !ok {
+			text, ok := c.cfg.Text.GenerateStory(ctx, id)
+			if !ok {
 				c.log.Debug("editor: story not in live state", "story", id)
+				c.recordEvent(activity.Event{
+					ID:         activity.EntityID(EditorAgentName, id, "story_absent"),
+					Kind:       activity.KindSemantic,
+					Outcome:    activity.OutcomeSkipped,
+					OccurredAt: c.now().UTC(),
+					StoryID:    id,
+					ReasonCode: "story_absent",
+				})
+				continue
 			}
+			outcome := activity.OutcomeCompleted
+			reason := "brief_generated"
+			if !text.Available || text.Provenance != live.BriefGenerated {
+				outcome = activity.OutcomeCompletedWithFallback
+				reason = "brief_fallback"
+			}
+			c.recordEvent(activity.Event{
+				ID:         activity.EntityID(EditorAgentName, id, text.GeneratedAt+"|"+text.Provenance),
+				Kind:       activity.KindSemantic,
+				Outcome:    outcome,
+				OccurredAt: c.now().UTC(),
+				StoryID:    id,
+				Title:      text.Title,
+				Model:      text.Model,
+				ReasonCode: reason,
+				Summary: map[string]any{
+					"available":    text.Available,
+					"provenance":   text.Provenance,
+					"source_count": text.SourceCount,
+				},
+			})
 		}
 	}
 }
@@ -141,6 +181,10 @@ type editorAgent struct {
 }
 
 func (e *editorAgent) Name() string { return e.name }
+func (e *editorAgent) SetActivity(rec activity.Recorder) {
+	e.base.SetActivity(rec)
+	e.core.record = e.base.RecordSemantic
+}
 
 func (e *editorAgent) Start(ctx context.Context) error {
 	if !e.started.CompareAndSwap(false, true) {

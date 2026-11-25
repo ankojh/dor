@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ankojh/dor/config"
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/decide"
 	"github.com/ankojh/dor/internal/llm"
@@ -49,6 +50,24 @@ func (c *classifier) handle(ctx context.Context, msg *Message, out *Emitter) err
 		return Terminal(fmt.Errorf("classify: article has no id"))
 	}
 	result := c.classify(ctx, &article)
+	activity.Annotate(ctx, activity.Event{
+		CanonicalArticleID: article.Id,
+		Title:              article.Title,
+		URL:                article.Url,
+		SourceID:           article.SourceId,
+		Backend:            result.GetBackend(),
+		ReasonCode:         categoryReason(result),
+		Summary: map[string]any{
+			"category":   categoryName(result.GetCategory()),
+			"accepted":   result.GetAccepted(),
+			"fallback":   result.GetFallback(),
+			"degraded":   result.GetDegraded(),
+			"confidence": result.GetConfidence(),
+		},
+	})
+	if result.GetFallback() || result.GetDegraded() {
+		activity.Observe(ctx).SetOutcome(activity.OutcomeCompletedWithFallback)
+	}
 	data, err := proto.Marshal(result)
 	if err != nil {
 		return fmt.Errorf("classify: marshal: %w", err)
@@ -151,6 +170,19 @@ func (c *classifier) fromClaude(ctx context.Context, article *dorv1.Article, lan
 		Lang:       lang,
 		Entities:   dedupeStrings(enrichment.Entities),
 	}, true
+}
+
+func categoryReason(result *dorv1.ClassifiedArticle) string {
+	switch {
+	case result == nil:
+		return ""
+	case result.GetDegraded():
+		return "degraded_fallback"
+	case result.GetFallback():
+		return "fallback"
+	default:
+		return ""
+	}
 }
 
 func (c *classifier) thresholds() config.Thresholds {

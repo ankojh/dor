@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ankojh/dor/config"
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/decide"
 	"github.com/ankojh/dor/internal/geo"
@@ -256,6 +257,9 @@ type clusterer struct {
 }
 
 func (c *clusterer) Name() string { return c.base.Name() }
+func (c *clusterer) SetActivity(rec activity.Recorder) {
+	c.base.SetActivity(rec)
+}
 func (c *clusterer) Consume(ctx context.Context) error {
 	return c.base.Consume(ctx)
 }
@@ -813,7 +817,34 @@ func (c *clusterer) process(ctx context.Context, articleID string) error {
 	c.enqueueStore(story, article)
 	c.enqueueEnrichment(join.Place, join.Class, article)
 	_ = kv.Delete(ctx, key)
+	// Record only after the story metadata, outputs and commit marker succeeded.
+	// A crash before this point replays the same assignment rather than
+	// reporting a completion that never happened.
+	c.base.RecordSemantic(activity.Event{
+		ID:                 activity.EntityID(ClusterDurable, articleID, story.Story.Id),
+		Kind:               activity.KindSemantic,
+		Outcome:            activity.OutcomeCompleted,
+		OccurredAt:         now,
+		CanonicalArticleID: articleID,
+		Title:              article.Title,
+		URL:                article.Url,
+		SourceID:           article.SourceId,
+		StoryID:            story.Story.Id,
+		ReasonCode:         joinReason(joinKind),
+		Summary: map[string]any{
+			"join":         joinKind.String(),
+			"category":     categoryName(category),
+			"source_count": story.Story.SourceCount,
+		},
+	})
 	return nil
+}
+
+func joinReason(kind dorv1.JoinKind) string {
+	if kind == dorv1.JoinKind_JOIN_KIND_JOINED {
+		return "story_joined"
+	}
+	return "story_new"
 }
 
 // storyForArticleLocked returns the story an article belongs to in memory.

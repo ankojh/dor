@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/agents"
 	"github.com/ankojh/dor/internal/alert"
 	"github.com/ankojh/dor/internal/bus"
@@ -61,6 +62,9 @@ type config struct {
 
 	dbURL      string
 	dbMaxConns int
+
+	activityEnabled   bool
+	activityRetention time.Duration
 
 	gatewayAddr    string
 	gatewayID      string
@@ -123,6 +127,9 @@ func runCommand(args []string) error {
 		dbURL:      envOr("DOR_DATABASE_URL", "postgres://dor:dor@127.0.0.1:5433/dor?sslmode=disable"),
 		dbMaxConns: envIntOr("DOR_DB_MAX_CONNECTIONS", 10),
 
+		activityEnabled:   envBoolOr("DOR_ACTIVITY_ENABLED", true),
+		activityRetention: envDurationOr("DOR_ACTIVITY_RETENTION", 7*24*time.Hour),
+
 		gatewayAddr:    envOr("DOR_GATEWAY_ADDR", gateway.DefaultAddr),
 		gatewayID:      envOr("DOR_GATEWAY_ID", ""),
 		gatewayOrigins: envOr("DOR_GATEWAY_ORIGINS", "localhost:*,127.0.0.1:*"),
@@ -182,6 +189,8 @@ func runCommand(args []string) error {
 
 	fs.StringVar(&cfg.dbURL, "db-url", cfg.dbURL, "Postgres URL; empty or off disables durable writes")
 	fs.IntVar(&cfg.dbMaxConns, "db-max-conns", cfg.dbMaxConns, "Postgres pool size")
+	fs.BoolVar(&cfg.activityEnabled, "activity-enabled", cfg.activityEnabled, "record per-report processing activity in Postgres")
+	fs.DurationVar(&cfg.activityRetention, "activity-retention", cfg.activityRetention, "how long processing activity is retained")
 
 	fs.StringVar(&cfg.gatewayAddr, "gateway-addr", cfg.gatewayAddr, "WebSocket gateway listen address; empty disables it")
 	fs.StringVar(&cfg.gatewayOrigins, "gateway-origins", cfg.gatewayOrigins, "comma-separated WebSocket Origin patterns")
@@ -343,6 +352,29 @@ func runCommand(args []string) error {
 		}()
 	}
 
+	// Durable per-report activity is additive evidence, never business state.
+	// Capture is off when Postgres or an explicit disable is the only option;
+	// the read API explains the resulting coverage gap instead of filling it
+	// with process-local substitutes.
+	activityRecorder := activity.Recorder(activity.Disabled{ReasonText: "durable activity storage is not configured (Postgres unavailable)"})
+	if !cfg.activityEnabled {
+		activityRecorder = activity.Disabled{ReasonText: "activity capture is disabled (DOR_ACTIVITY_ENABLED=false)"}
+	} else if dbStore != nil {
+		activityOpts := activity.DefaultRecorderOptions()
+		activityOpts.Retention = cfg.activityRetention
+		activityOpts.Logger = logger
+		recorder := activity.NewPostgresRecorder(dbStore.Pool(), activityOpts)
+		activityRecorder = recorder
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := recorder.Close(closeCtx); err != nil {
+				logger.Warn("activity recorder close", "err", err)
+			}
+		}()
+		logger.Info("processing activity capture ready", "retention", activity.FormatCoverage(cfg.activityRetention))
+	}
+
 	// The runtime participant must exist before agents start. It pauses raw
 	// producers and blocks new writer admissions as soon as the durable
 	// maintenance fence closes, and advertises the exact drain state.
@@ -465,6 +497,7 @@ func runCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	registry.SetActivity(activityRecorder)
 	selected, err := registry.Select(pipelineSelection(cfg.agents))
 	if err != nil {
 		return err
@@ -517,6 +550,7 @@ func runCommand(args []string) error {
 		}
 		if dbStore != nil {
 			gwCfg.Store = dbStore
+			gwCfg.Activity = activity.NewReader(dbStore.Pool(), cfg.activityRetention, activityRecorder)
 		}
 		gwCfg.Places = enrichmentDeps.Gazetteer
 		gwCfg.Ops = opsHTTP

@@ -106,17 +106,18 @@ func (p PushConfig) Available() (bool, string) {
 
 // Config configures one gateway process.
 type Config struct {
-	Addr    string
-	ID      string
-	Origins []string
-	Bus     *bus.Bus
-	Logger  *slog.Logger
-	Text    TextService
-	Alerts  *alert.Store
-	Matcher *matcher.Service
-	Push    PushConfig
-	Store   StoryStore
-	Places  *geo.Gazetteer
+	Addr     string
+	ID       string
+	Origins  []string
+	Bus      *bus.Bus
+	Logger   *slog.Logger
+	Text     TextService
+	Alerts   *alert.Store
+	Matcher  *matcher.Service
+	Push     PushConfig
+	Store    StoryStore
+	Activity ActivityStore
+	Places   *geo.Gazetteer
 	// Ops mounts /ops, /api/ops, the narrow runtime controls and the
 	// wrong-link report queue. Nil serves only the gateway endpoints.
 	Ops *ops.HTTP
@@ -204,6 +205,9 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/text", s.handleText)
 	mux.HandleFunc("GET /api/stories", s.handleStories)
 	mux.HandleFunc("GET /api/stories/{id}", s.handleStoryDetail)
+	mux.HandleFunc("GET /api/activity", s.handleActivityList)
+	mux.HandleFunc("GET /api/activity/articles/{id}", s.handleActivityArticle)
+	mux.HandleFunc("GET /api/activity/stories/{id}", s.handleActivityStory)
 	mux.HandleFunc("GET /api/histogram", s.handleHistogram)
 	mux.HandleFunc("GET /api/places", s.handlePlaces)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)

@@ -5,7 +5,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/ankojh/dor/internal/activity"
 )
+
+// ActivityAware is implemented by agents whose handler lifecycle should record
+// durable processing evidence. Wrapper agents forward to every Base they own.
+type ActivityAware interface {
+	SetActivity(activity.Recorder)
+}
 
 // Registry maps names to agents so --agents can select a subset.
 type Registry struct {
@@ -36,6 +44,19 @@ func (r *Registry) Register(a Agent) error {
 	r.agents[name] = a
 	r.order = append(r.order, name)
 	return nil
+}
+
+// SetActivity attaches the recorder to every registered agent. It is called
+// once after construction and before Start; agents that cannot record ignore
+// it, and a nil recorder leaves capture disabled.
+func (r *Registry) SetActivity(rec activity.Recorder) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.agents {
+		if aware, ok := a.(ActivityAware); ok {
+			aware.SetActivity(rec)
+		}
+	}
 }
 
 // Names returns registered names in registration order.

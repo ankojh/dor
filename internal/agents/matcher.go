@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/matcher"
 	"github.com/ankojh/dor/internal/pb/dorv1"
@@ -111,6 +112,13 @@ type matcherAgent struct {
 }
 
 func (m *matcherAgent) Name() string { return m.name }
+func (m *matcherAgent) SetActivity(rec activity.Recorder) {
+	for _, a := range []Agent{m.articles, m.stories} {
+		if aware, ok := a.(ActivityAware); ok {
+			aware.SetActivity(rec)
+		}
+	}
+}
 
 func (m *matcherAgent) Start(ctx context.Context) error {
 	if !m.started.CompareAndSwap(false, true) {

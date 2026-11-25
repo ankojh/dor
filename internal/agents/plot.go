@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ankojh/dor/config"
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/decide"
 	"github.com/ankojh/dor/internal/geo"
@@ -53,6 +54,18 @@ func (p *plotter) handle(ctx context.Context, msg *Message, out *Emitter) error 
 		return Terminal(fmt.Errorf("plot: article has no id"))
 	}
 	placed := p.place(ctx, &article)
+	activity.Annotate(ctx, activity.Event{
+		CanonicalArticleID: article.Id,
+		Title:              article.Title,
+		URL:                article.Url,
+		SourceID:           article.SourceId,
+		Backend:            placed.GetBackend(),
+		ReasonCode:         placeReason(placed),
+		Summary:            placeSummary(placed),
+	})
+	if placed.GetFallback() || placed.GetDegraded() {
+		activity.Observe(ctx).SetOutcome(activity.OutcomeCompletedWithFallback)
+	}
 	data, err := proto.Marshal(placed)
 	if err != nil {
 		return fmt.Errorf("plot: marshal: %w", err)
@@ -131,6 +144,37 @@ func (p *plotter) place(ctx context.Context, article *dorv1.Article) (res *dorv1
 		return res
 	}
 	return p.deterministic(article, candidates, countryHint)
+}
+
+func placeReason(placed *dorv1.PlacedArticle) string {
+	switch {
+	case placed == nil:
+		return ""
+	case placed.GetDegraded():
+		return "degraded_fallback"
+	case placed.GetFallback():
+		return "fallback"
+	default:
+		return ""
+	}
+}
+
+func placeSummary(placed *dorv1.PlacedArticle) map[string]any {
+	if placed == nil {
+		return nil
+	}
+	summary := map[string]any{
+		"locations": len(placed.GetLocations()),
+		"primary":   placed.GetPrimary(),
+		"fallback":  placed.GetFallback(),
+		"degraded":  placed.GetDegraded(),
+	}
+	if primary := int(placed.GetPrimary()); primary >= 0 && primary < len(placed.GetLocations()) {
+		loc := placed.GetLocations()[primary]
+		summary["place"] = loc.GetName()
+		summary["precision"] = loc.GetPrecision().String()
+	}
+	return summary
 }
 
 func (p *plotter) candidates(article *dorv1.Article, countryHint string, max int) []geo.Place {

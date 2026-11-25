@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/pb/dorv1"
@@ -96,17 +97,33 @@ func (n *normalizer) handle(ctx context.Context, msg *Message, out *Emitter) err
 	var raw dorv1.RawArticle
 	if err := proto.Unmarshal(msg.Data, &raw); err != nil {
 		n.drop("malformed")
+		activity.Annotate(ctx, activity.Event{ReasonCode: "malformed", Summary: map[string]any{"disposition": "dropped"}})
+		activity.Observe(ctx).SetOutcome(activity.OutcomeDiscarded)
 		n.log.Warn("normalizer: malformed raw article", "msg_id", msg.ID(), "err", err)
 		return nil
 	}
+	activity.Annotate(ctx, activity.Event{
+		RawArticleID: raw.Id,
+		Title:        raw.Title,
+		URL:          raw.Url,
+		SourceID:     raw.SourceId,
+	})
 	clean, record, reason, ok := n.normalize(&raw)
 	if !ok {
 		n.drop(reason)
+		activity.Annotate(ctx, activity.Event{ReasonCode: reason, Summary: map[string]any{"disposition": "dropped"}})
+		activity.Observe(ctx).SetOutcome(activity.OutcomeDiscarded)
 		n.log.Debug("normalizer: dropped article", "raw_id", raw.Id, "reason", reason)
 		return nil
 	}
 	if reason := n.claim(ctx, msg.ID(), clean); reason != "" {
 		n.drop(reason)
+		activity.Annotate(ctx, activity.Event{
+			CanonicalArticleID: clean.Id,
+			ReasonCode:         reason,
+			Summary:            map[string]any{"disposition": "deduplicated"},
+		})
+		activity.Observe(ctx).SetOutcome(activity.OutcomeDiscarded)
 		return nil
 	}
 
@@ -121,8 +138,18 @@ func (n *normalizer) handle(ctx context.Context, msg *Message, out *Emitter) err
 	}
 	n.metrics.published.Inc()
 	n.remember(ctx, clean)
+	activity.Annotate(ctx, activity.Event{
+		CanonicalArticleID: clean.Id,
+		Title:              clean.Title,
+		URL:                clean.Url,
+		SourceID:           clean.SourceId,
+		Summary:            map[string]any{"disposition": "published"},
+	})
 	if n.cfg.Sink != nil && !n.cfg.Sink.Enqueue(record) {
 		n.drop("store")
+		activity.Annotate(ctx, activity.Event{
+			Summary: map[string]any{"store_queue_full": true},
+		})
 		n.log.Debug("normalizer: store queue full", "article_id", clean.Id)
 	}
 	return nil

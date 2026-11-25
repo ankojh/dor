@@ -6,6 +6,9 @@ import "./styles.css";
 const ActivityPage = lazy(() =>
   import("./activity/ActivityPage").then((module) => ({ default: module.ActivityPage })),
 );
+const EvolutionPage = lazy(() =>
+  import("./evolution/EvolutionPage").then((module) => ({ default: module.EvolutionPage })),
+);
 
 const root = document.getElementById("root");
 if (!root) {
@@ -18,6 +21,10 @@ render(
     path === "/activity" ? (
       <Suspense fallback={<div class="activity-boot">Loading processing activity…</div>}>
         <ActivityPage />
+      </Suspense>
+    ) : path === "/evolution" ? (
+      <Suspense fallback={<div class="activity-boot">Loading story evolution…</div>}>
+        <EvolutionPage />
       </Suspense>
     ) : (
       <App />

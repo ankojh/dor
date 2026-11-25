@@ -1399,6 +1399,20 @@ export function App() {
     location.assign(processingHref(storyId, articleId));
   };
 
+  const evolutionHref = (storyId: string | null): string => {
+    const params = new URLSearchParams();
+    if (storyId) params.set("story", storyId);
+    params.set("back", `${location.pathname}${location.search}${location.hash}`);
+    return `/evolution?${params.toString()}`;
+  };
+
+  const openEvolution = (event: MouseEvent, storyId: string | null): void => {
+    event.preventDefault();
+    if (!storyId) return;
+    syncHash(storyId);
+    location.assign(evolutionHref(storyId));
+  };
+
   const detailsMiss = new TtlLruCache<string, true>();
   const detailsInflight = new Set<string>();
 
@@ -3682,6 +3696,17 @@ export function App() {
                   >
                     How Dor processed this →
                   </a>
+                  <Show when={selectedItem()?.row.storyId}>
+                    {(storyId) => (
+                      <a
+                        class="text-btn activity-story-link"
+                        href={evolutionHref(storyId())}
+                        onClick={(event) => openEvolution(event, storyId())}
+                      >
+                        Story evolution →
+                      </a>
+                    )}
+                  </Show>
                   <p class="scope-note">
                     {selectedItem() ? wirePlace(selectedItem()!.row).text : "Location pending"}.
                     Story details are not ready yet.
@@ -3714,6 +3739,13 @@ export function App() {
                       }
                     >
                       How Dor processed this →
+                    </a>
+                    <a
+                      class="text-btn activity-story-link"
+                      href={evolutionHref(details().story.id)}
+                      onClick={(event) => openEvolution(event, details().story.id)}
+                    >
+                      Story evolution →
                     </a>
                     <details class="story-times">
                       <summary>Story timestamps &amp; source count</summary>

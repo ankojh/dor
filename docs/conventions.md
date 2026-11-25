@@ -332,9 +332,17 @@ Read API (no-store, three-second deadline, existing guards):
   numbers are stable per story; invalid/unknown revisions return `400`/`404`
   with machine-readable error codes.
 
-LI-04 consumes these endpoints; it must treat revisions as recorded knowledge,
-not event time, and must not substitute current titles for captured relation
-labels.
+`/evolution` consumes these endpoints as a separate lazy page. It starts at the
+latest retained revision (“Current” means current recorded knowledge, not a
+continuous live reconstruction), freezes the selected historical snapshot, and
+never reads `/api/text` or today’s story snapshot for historical content. For
+Current only, it replays retained relation events so a withdrawal recorded after
+the latest story revision is visible as a relationship change; historical
+revisions use the server’s as-of-revision relationship state. It shows source
+publication, story observation/update and revision recording clocks separately,
+labels related-story links as current, and displays redacted/partial/truncated
+states plus `read_consistency: bounded`. The globe remains current around this
+read-only page.
 
 ## Subjects
 
@@ -513,15 +521,16 @@ probe is no longer posted or rendered; it remains only as a protobuf-codegen
 round-trip test. Do not put data work on the main thread.
 
 `web/src/index.tsx` switches by pathname. `/` mounts the globe app and its
-socket; `/activity` lazy-loads a separate read-only Processing page, so it does
-not mount the globe worker or socket. The page accepts
+socket; `/activity` and `/evolution` lazy-load separate read-only pages, so they
+do not mount the globe worker or socket. Processing accepts
 `/activity?article=<id>`, `/activity?story=<id>`, `stage`/`outcome`/`q` filters
-and a same-origin `back` path for returning to the previous globe story/camera
-state. Filters and selection are mirrored into the URL with `replaceState`.
-The gateway does not serve web assets. Vite dev serves the SPA fallback; an
-external static host must rewrite a direct `/activity` (and `/activity/`) request
-to `/index.html` or deep-link refresh will 404. Do not add a gateway route that
-pretends to host the page.
+and a same-origin `back` path. Story evolution accepts
+`/evolution?story=<id>&revision=<n>` plus `back`; omitting `revision` means the
+latest retained state. Both pages mirror selection into the URL with
+`replaceState` and respect browser back/forward. The gateway does not serve web
+assets. Vite dev serves the SPA fallback; an external static host must rewrite
+direct `/activity` and `/evolution` requests to `/index.html` or deep-link
+refresh will 404. Do not add a gateway route that pretends to host these pages.
 
 ## Docker
 

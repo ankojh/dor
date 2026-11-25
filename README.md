@@ -64,8 +64,10 @@ make web-dev             # http://127.0.0.1:5173
 ```
 
 The Processing page deep-links as `/activity?article=<id>` or
-`/activity?story=<id>`. It is not mounted by the gateway; an external static host
-must rewrite direct `/activity` requests to `index.html`.
+`/activity?story=<id>`. Story evolution deep-links as
+`/evolution?story=<id>&revision=<n>` (omit `revision` for the latest retained
+state). Neither page is mounted by the gateway; an external static host must
+rewrite direct `/activity` and `/evolution` requests to `index.html`.
 
 Retained story evolution is read from
 `/api/stories/{id}/history` and `/api/stories/{id}/history/{revision}`. The

@@ -123,9 +123,9 @@ function CoverageBox(props: { coverage: ActivityCoverage; serverTime: number }) 
           <p class="activity-note">
             Recorder counters describe this process. Other processes contribute through the same
             durable table. Gaps are explicit; a recent response is not proof that a source pipeline
-            is working. Pages advance on a commit-time keyset with a bounded five-second,
-            ten-event late-commit recheck, so duplicate ids can repeat but forward progress is
-            guaranteed; this is not a claim of lossless delivery for arbitrarily late commits.
+            is working. Pages advance on a commit-time keyset with a bounded five-second, ten-event
+            late-commit recheck, so duplicate ids can repeat but forward progress is guaranteed;
+            this is not a claim of lossless delivery for arbitrarily late commits.
           </p>
         </Show>
       </div>
@@ -366,6 +366,13 @@ export function ActivityPage() {
     if (pendingEvents().length >= MAX_PENDING_EVENTS) setPendingOverflow(true);
   });
 
+  const evolutionHref = (storyId: string | null): string => {
+    const params = new URLSearchParams();
+    if (storyId) params.set("story", storyId);
+    params.set("back", `${window.location.pathname}${window.location.search}`);
+    return `/evolution?${params.toString()}`;
+  };
+
   const globeHref = (storyId?: string | null): string => {
     const destinationStory = storyId || selectedStoryID() || selectedStory();
     const backPath = safeInternalPath(back());
@@ -374,7 +381,12 @@ export function ActivityPage() {
         const url = new URL(backPath, window.location.origin);
         const backStory =
           new URLSearchParams(url.hash.slice(1)).get("story") ?? url.searchParams.get("story");
-        if (!destinationStory || !backStory || backStory === destinationStory) return backPath;
+        if (
+          url.pathname === "/" &&
+          (!destinationStory || !backStory || backStory === destinationStory)
+        ) {
+          return backPath;
+        }
       } catch {
         // Fall through to a clean story URL.
       }
@@ -980,9 +992,14 @@ export function ActivityPage() {
                           sequence.
                         </p>
                       </div>
-                      <a class="chip" href={globeHref(selectedStory())}>
-                        Open on globe
-                      </a>
+                      <div class="activity-report-actions">
+                        <a class="chip" href={globeHref(selectedStory())}>
+                          Open on globe
+                        </a>
+                        <a class="chip" href={evolutionHref(selectedStory())}>
+                          Story evolution →
+                        </a>
+                      </div>
                     </div>
                     <Show when={storyLoading()}>
                       <p class="activity-empty">Loading story observations…</p>
@@ -1070,6 +1087,13 @@ export function ActivityPage() {
                       <a class="chip" href={globeHref()}>
                         Back to globe
                       </a>
+                      <Show when={selectedStoryID()}>
+                        {(storyId) => (
+                          <a class="chip" href={evolutionHref(storyId())}>
+                            Story evolution →
+                          </a>
+                        )}
+                      </Show>
                     </div>
                   </div>
 

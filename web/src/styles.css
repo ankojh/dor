@@ -2747,16 +2747,16 @@ details[open] > summary {
 .activity-shell {
   width: min(1480px, 100%);
   margin: 0 auto;
-  padding: 32px 28px 20px;
+  padding: var(--sp-4) var(--sp-5);
   display: grid;
-  gap: 18px;
+  gap: var(--sp-3);
 }
 
 .activity-intro {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: var(--sp-5);
 }
 
 .activity-intro h1 {
@@ -2836,7 +2836,7 @@ details[open] > summary {
 
 .activity-layout {
   display: grid;
-  grid-template-columns: minmax(280px, 330px) minmax(0, 1fr) minmax(290px, 350px);
+  grid-template-columns: minmax(260px, 280px) minmax(0, 1fr) minmax(270px, 290px);
   gap: 16px;
   align-items: start;
 }
@@ -3026,13 +3026,68 @@ details[open] > summary {
 
 .activity-flow {
   display: grid;
-  gap: 9px;
-  padding: 16px 17px;
+  gap: var(--sp-4);
+  margin: var(--sp-4);
+  background: linear-gradient(var(--line-strong), var(--line-strong)) center top / 1px 100% no-repeat;
 }
 
+.activity-about {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.activity-about summary { cursor: pointer; width: fit-content; }
+.activity-about > p { margin: var(--sp-3) 0; max-width: 100ch; }
+.activity-about .activity-coverage { padding-left: 0; }
+.activity-lede { margin: 0; }
+.activity-updates { min-height: 44px; display: flex; align-items: center; padding-inline: var(--sp-3); }
+.activity-new { cursor: pointer; }
+.activity-starting > summary {
+  padding: var(--sp-4);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  border-bottom: 1px solid var(--line);
+}
+.activity-source-name { font-size: var(--fs-sm); color: var(--text-2); }
+.activity-stage-duration { grid-column: 2; grid-row: 1; font-size: var(--fs-xs); color: var(--text-2); white-space: nowrap; }
+.activity-stage > .activity-stage-meta { grid-column: 1 / -1; }
+.activity-stage .pill { text-transform: none; letter-spacing: normal; white-space: nowrap; }
+.activity-stage-head { align-items: flex-start; flex-direction: column; gap: var(--sp-2); }
+.activity-branch > .activity-stage { grid-template-columns: minmax(0, 1fr); align-content: start; }
+.activity-branch .activity-stage-duration { grid-column: 1; grid-row: auto; justify-self: end; }
+.activity-branch > .activity-stage::before,
+.activity-branch > .activity-stage::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: 1px;
+  height: var(--sp-3);
+  background: var(--line-strong);
+}
+.activity-branch > .activity-stage::before { bottom: 100%; }
+.activity-branch > .activity-stage::after { top: 100%; }
+.activity-branch::before,
+.activity-branch::after {
+  content: "";
+  position: absolute;
+  left: calc(100% / 6);
+  right: calc(100% / 6);
+  height: 1px;
+  background: var(--line-strong);
+}
+.activity-branch::before { top: 0; }
+.activity-branch::after { bottom: 0; }
+.activity-flow > .activity-not-observed { background: var(--panel-solid); }
+
+
 .activity-branch-label {
-  margin: 4px 0 0;
-  font-family: var(--mono);
+  margin: 0;
+  background: var(--panel-solid);
+  padding-block: var(--sp-1);
+  text-align: center;
+  font-family: var(--ui);
   font-size: var(--fs-xs);
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -3040,12 +3095,17 @@ details[open] > summary {
 }
 
 .activity-branch {
+  position: relative;
+  padding-block: var(--sp-3);
+  background: var(--panel-solid);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 9px;
 }
 
 .activity-stage {
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) auto;
   display: grid;
   gap: 7px;
   width: 100%;
@@ -3054,7 +3114,7 @@ details[open] > summary {
   border-radius: var(--r-sm);
   text-align: left;
   color: var(--text);
-  background: rgba(5, 10, 21, 0.7);
+  background: var(--panel-solid);
 }
 
 .activity-stage:hover {
@@ -3063,7 +3123,8 @@ details[open] > summary {
 
 .activity-stage.selected {
   border-color: var(--accent);
-  background: rgba(94, 242, 255, 0.06);
+  background: var(--panel-solid);
+  box-shadow: inset 3px 0 var(--accent);
 }
 
 .activity-stage-title {
@@ -3281,9 +3342,7 @@ details[open] > summary {
     grid-column: 1 / -1;
     max-height: none;
   }
-  .activity-branch {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+
 }
 
 @media (max-width: 760px) {
@@ -3323,7 +3382,9 @@ details[open] > summary {
   }
   .activity-branch {
     grid-template-columns: minmax(0, 1fr);
+    background: transparent;
   }
+  .activity-branch::before, .activity-branch::after { display: none; }
   .activity-report-actions {
     justify-content: flex-start;
   }

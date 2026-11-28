@@ -35,9 +35,11 @@ import {
   summaryEntries,
   type OutcomeView,
   type StageGroup,
+  type ReportRow,
 } from "./model";
 import { localDateTime, localTime, refreshDisplayTimeEnvironment } from "../display-time";
 import { SourceLink, safeArticleURL } from "../ui/source-link";
+import { displaySourceName } from "../live/source-names";
 
 const POLL_MS = 2_000;
 const HIDDEN_POLL_MS = 15_000;
@@ -136,10 +138,14 @@ function CoverageBox(props: { coverage: ActivityCoverage; serverTime: number }) 
 
 function StageButton(props: { group: StageGroup; selected: boolean; onSelect: () => void }) {
   const view = () => outcomeView(props.group.latest, props.group.startOnly);
-  const time = () => {
-    const value = Date.parse(props.group.latest.occurred_at);
-    return Number.isFinite(value) ? localTime(value) : "Time unavailable";
-  };
+  const compactView = () => ({
+    ...view(),
+    label: props.group.startOnly
+      ? "Started · unconfirmed"
+      : props.group.latest.outcome === "completed_with_fallback"
+        ? "Done · fallback"
+        : view().label,
+  });
   return (
     <button
       type="button"
@@ -148,19 +154,15 @@ function StageButton(props: { group: StageGroup; selected: boolean; onSelect: ()
       onClick={props.onSelect}
     >
       <span class="activity-stage-head">
-        <span class="activity-stage-title">{props.group.label}</span>
-        <StatusPill view={view()} />
+        <span class="activity-stage-title">{props.group.stage === "embed" ? "Semantic vector" : props.group.label}</span>
+        <StatusPill view={compactView()} />
       </span>
       <span class="activity-stage-meta">
-        {props.group.attempts > 1
-          ? `${props.group.attempts} attempts`
-          : props.group.latest.kind === "stage_observed"
-            ? "observed result"
-            : "observed attempt"}
-        <span aria-hidden="true"> · </span>
-        {time()}
+        {props.group.attempts > 1 ? `${props.group.attempts} attempts` : "Recorded stage"}
       </span>
-      <span class="activity-stage-model">{eventModelLabel(props.group.latest)}</span>
+      <span class="activity-stage-duration">
+        {props.group.latest.duration_ms !== undefined ? `${props.group.latest.duration_ms} ms` : "—"}
+      </span>
     </button>
   );
 }
@@ -258,6 +260,10 @@ export function ActivityPage() {
   const [pendingEvents, setPendingEvents] = createSignal<ActivityEvent[]>([]);
   const [cursor, setCursor] = createSignal("");
   const [paused, setPaused] = createSignal(false);
+  const [pointerInList, setPointerInList] = createSignal(false);
+  const [focusInList, setFocusInList] = createSignal(false);
+  const listHeld = () => paused() || pointerInList() || focusInList();
+  let autoSelect = !initial.article && !initial.story && !initial.issue;
   const [pendingOverflow, setPendingOverflow] = createSignal(false);
   const [connection, setConnection] = createSignal<Connection>("loading");
   const [notice, setNotice] = createSignal<string | null>(null);
@@ -289,6 +295,20 @@ export function ActivityPage() {
 
   const listRows = createMemo(() => reportRows(listEvents()));
   const pendingCount = createMemo(() => pendingEvents().length);
+  const newReportCount = createMemo(() => {
+    const visible = new Set(listRows().map((row) => row.key));
+    return reportRows(pendingEvents()).filter((row) => !visible.has(row.key)).length;
+  });
+  const rowBatches = createMemo(() => {
+    const batches: { starting: boolean; rows: ReportRow[] }[] = [];
+    for (const row of listRows()) {
+      const starting = row.title === "Untitled report" && row.source === "Source not recorded" && !row.latest.source_id && row.startOnly;
+      const previous = batches[batches.length - 1];
+      if (starting && previous?.starting) previous.rows.push(row);
+      else batches.push({ starting, rows: [row] });
+    }
+    return batches;
+  });
   const coverage = createMemo(() => page()?.coverage);
   const selectedRow = createMemo(() =>
     listRows().find((row) => row.articleID === selectedArticle()),
@@ -322,6 +342,7 @@ export function ActivityPage() {
   const selectedArticleSource = createMemo(
     () =>
       articleData()?.source_name ||
+      articleData()?.source_id ||
       selectedRow()?.source ||
       [...articleEvents()].reverse().find((event) => event.source_name)?.source_name ||
       "",
@@ -344,12 +365,12 @@ export function ActivityPage() {
   });
 
   const connectionText = createMemo(() => {
-    if (connection() === "loading") return "Connecting to durable activity";
+    if (connection() === "loading") return "Connecting";
     if (connection() === "unavailable") return "Activity unavailable";
     if (connection() === "reconnecting") return "Reconnecting · keeping the last useful data";
-    if (paused()) return "Paused · backend work continues";
-    if (listRows().length === 0) return "Live · quiet (no recent observations)";
-    return "Live · polling every two seconds";
+    if (paused()) return "Paused";
+    if (listRows().length === 0) return "Live · no recent reports";
+    return "Live";
   });
 
   const freshnessText = createMemo(() => {
@@ -487,12 +508,12 @@ export function ActivityPage() {
       setLastSuccessAt(Date.now());
       if (!result.available) {
         setConnection("unavailable");
-        setNotice(result.reason || "Durable processing activity is not available.");
+        setNotice(result.reason || "Processing activity is unavailable.");
         delay = 10_000;
         return;
       }
       failureCount = 0;
-      if (paused()) {
+      if (listHeld()) {
         setPendingEvents((previous) =>
           mergeEventLists(previous, result.events ?? [], MAX_PENDING_EVENTS),
         );
@@ -609,7 +630,7 @@ export function ActivityPage() {
     setLinkIssue(null);
   };
 
-  const showNew = (): void => {
+  const showNew = (resume = false): void => {
     const overflowed = pendingOverflow();
     if (pendingCount() > 0) {
       setListEvents((previous) => mergeEventLists(previous, pendingEvents(), MAX_LIST_EVENTS));
@@ -621,16 +642,29 @@ export function ActivityPage() {
       );
     }
     setPendingOverflow(false);
-    setPaused(false);
+    if (resume) setPaused(false);
   };
 
   const togglePause = (): void => {
     if (paused()) {
-      showNew();
+      showNew(true);
     } else {
       setPaused(true);
     }
   };
+
+  createEffect(() => {
+    if (!listHeld() && pendingEvents().length > 0) showNew();
+  });
+
+  createEffect(() => {
+    if (!autoSelect || selectedArticle() || selectedStory()) return;
+    const newest = listRows().find((row) => row.articleID && row.title !== "Untitled report");
+    if (newest) {
+      autoSelect = false;
+      selectReport(newest.articleID, newest.storyID);
+    }
+  });
 
   createEffect(() => {
     syncURL();
@@ -692,6 +726,7 @@ export function ActivityPage() {
     };
     const onPopState = () => {
       const state = readLocation();
+      autoSelect = false;
       setSelectedArticle(state.article);
       setSelectedStory(state.story);
       setStageFilter(state.stage);
@@ -741,6 +776,45 @@ export function ActivityPage() {
     setSelectedStage(stage);
   };
 
+  const renderReport = (row: ReportRow) => {
+    const view = () => outcomeView(row.latest, row.startOnly);
+    return (
+      <button
+        type="button"
+        class={`activity-report ${
+          row.articleID
+            ? row.articleID === selectedArticle()
+              ? "selected"
+              : ""
+            : row.storyID === selectedStory()
+              ? "selected"
+              : ""
+        }`}
+        aria-pressed={
+          row.articleID
+            ? row.articleID === selectedArticle()
+            : row.storyID === selectedStory()
+        }
+        onClick={() => selectReport(row.articleID, row.storyID)}
+      >
+        <span class="activity-report-head">
+          <span class="activity-source-name">{row.source === "Source not recorded" ? (row.latest.source_id ? displaySourceName(row.latest.source_id) : "Source not recorded") : displaySourceName(row.source)}</span>
+          <span class="activity-muted">
+            {localTime(Date.parse(row.latest.occurred_at), nowMs())}
+          </span>
+        </span>
+        <span class="activity-report-title">{row.title === "Untitled report" ? `Report ${shortID(row.articleID)}` : row.title}</span>
+        <span class="activity-report-meta">
+          <StatusPill view={view()} />
+          <span>{stageInfo(row.latest.stage).label}</span>
+          <span class="activity-muted">
+            {row.stageCount} {row.stageCount === 1 ? "stage" : "stages"}
+          </span>
+        </span>
+      </button>
+    );
+  };
+
   return (
     <div class="activity-page">
       <AppHeader
@@ -753,37 +827,29 @@ export function ActivityPage() {
       <main class="activity-shell">
         <section class="activity-intro" aria-labelledby="activity-title">
           <div>
-            <p class="cap">Observed work · not a simulation</p>
-            <h1 id="activity-title">How Dor processes reports</h1>
-            <p class="activity-lede">
-              Select a real report to inspect the work Dor actually recorded: stages, decisions,
-              fallbacks, retries and the evidence behind its story.
-            </p>
+            <h1 id="activity-title">Processing</h1>
+            <p class="activity-lede">What Dor did with each report, as it happened.</p>
           </div>
           <div class="activity-controls">
-            <Show when={paused()}>
-              <button
-                type="button"
-                class="chip primary"
-                disabled={pendingCount() === 0}
-                onClick={showNew}
-              >
-                Show new activity{pendingCount() ? ` (${pendingCount()})` : ""}
-              </button>
-            </Show>
+            <span aria-live="polite" class={`pill pill--${connection() === "live" ? (paused() ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}`}>{connectionText()}</span>
             <button type="button" class="chip" onClick={togglePause}>
               {paused() ? "Resume list" : "Pause list"}
             </button>
           </div>
         </section>
 
-        <div class="activity-statusbar">
-          <span class={`pill pill--${connection() === "live" ? (paused() ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}`}>{connectionText()}</span>
-          <span class="activity-muted">{freshnessText()}</span>
-          <span class="sr-only" aria-live="polite">
-            {connectionText()}
-          </span>
-        </div>
+        <details class="activity-about">
+          <summary>About this page</summary>
+          <p>Only recorded work appears here. Progress is never simulated. Capture starts when enabled;
+            earlier work and optional stages may be missing. A report, a grouped story and an attempt
+            are different records. A recent response does not prove a source is working.</p>
+          <p>Completion means a handler recorded a result, not that a browser received it or a later
+            write succeeded. Viewing this page never generates, retries or restarts work and makes no model calls.</p>
+          <p class="activity-muted">{freshnessText()}</p>
+          <Show when={coverage()}>
+            {(value) => <CoverageBox coverage={value()} serverTime={page()?.server_time ?? Math.floor(Date.now() / 1000)} />}
+          </Show>
+        </details>
 
         <Show when={notice()}>
           {(message) => (
@@ -816,14 +882,28 @@ export function ActivityPage() {
         </Show>
 
         <div class="activity-layout">
-          <aside class="activity-panel activity-list" aria-label="Recent processing activity">
+          <aside class="activity-panel activity-list" aria-label="Recent processing activity"
+            onPointerEnter={() => setPointerInList(true)}
+            onPointerLeave={() => setPointerInList(false)}
+            onFocusIn={() => setFocusInList(true)}
+            onFocusOut={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusInList(false);
+            }}
+          >
             <div class="activity-panel-head">
               <div>
                 <h2>Recent activity</h2>
-                <p class="activity-muted">Actual captured observations, newest first.</p>
+                <p class="activity-muted">Recorded reports, newest first.</p>
               </div>
               <Show when={paused()}>
                 <span class="cap">held {pendingCount()}</span>
+              </Show>
+            </div>
+            <div class="activity-updates">
+              <Show when={pendingCount() > 0}>
+                <button type="button" class="pill pill--info activity-new" onClick={() => showNew(paused())}>
+                  {newReportCount() > 0 ? `${newReportCount()} new reports ↑` : "Updated activity ↑"}
+                </button>
               </Show>
             </div>
             <div class="activity-filters">
@@ -881,7 +961,7 @@ export function ActivityPage() {
                       fallback={
                         <p>
                           {page()?.reason ||
-                            "Durable activity storage is not available. No healthy-looking feed is shown."}
+                            "Processing activity is unavailable. Try again shortly."}
                         </p>
                       }
                     >
@@ -899,56 +979,17 @@ export function ActivityPage() {
                   </div>
                 }
               >
-                <For each={listRows()}>
-                  {(row) => {
-                    const view = () => outcomeView(row.latest, row.startOnly);
-                    return (
-                      <button
-                        type="button"
-                        class={`activity-report ${
-                          row.articleID
-                            ? row.articleID === selectedArticle()
-                              ? "selected"
-                              : ""
-                            : row.storyID === selectedStory()
-                              ? "selected"
-                              : ""
-                        }`}
-                        aria-pressed={
-                          row.articleID
-                            ? row.articleID === selectedArticle()
-                            : row.storyID === selectedStory()
-                        }
-                        onClick={() => selectReport(row.articleID, row.storyID)}
-                      >
-                        <span class="activity-report-head">
-                          <span class="cap">{row.source}</span>
-                          <span class="activity-muted">
-                            {localTime(Date.parse(row.latest.occurred_at), nowMs())}
-                          </span>
-                        </span>
-                        <span class="activity-report-title">{row.title}</span>
-                        <span class="activity-report-meta">
-                          <StatusPill view={view()} />
-                          <span>{stageInfo(row.latest.stage).label}</span>
-                          <span class="activity-muted">
-                            {row.stageCount} {row.stageCount === 1 ? "stage" : "stages"}
-                          </span>
-                        </span>
-                        <span class="activity-report-model">{eventModelLabel(row.latest)}</span>
-                      </button>
-                    );
-                  }}
+                <For each={rowBatches()}>
+                  {(batch) => (
+                    <Show when={batch.starting} fallback={renderReport(batch.rows[0]!)}>
+                      <details class="activity-starting">
+                        <summary>{batch.rows.length} {batch.rows.length === 1 ? "report" : "reports"} starting…</summary>
+                        <For each={batch.rows}>{renderReport}</For>
+                      </details>
+                    </Show>
+                  )}
                 </For>
               </Show>
-            </Show>
-            <Show when={coverage()}>
-              {(value) => (
-                <CoverageBox
-                  coverage={value()}
-                  serverTime={page()?.server_time ?? Math.floor(Date.now() / 1000)}
-                />
-              )}
             </Show>
           </aside>
 
@@ -1038,7 +1079,7 @@ export function ActivityPage() {
                             >
                               <span>{choice.title || `Report ${shortID(choice.id)}`}</span>
                               <span class="activity-muted">
-                                {choice.source || "source not recorded"}
+                                {choice.source ? displaySourceName(choice.source) : "Source not recorded"}
                               </span>
                             </button>
                           )}
@@ -1073,7 +1114,7 @@ export function ActivityPage() {
                       <p class="cap">Selected report</p>
                       <h2>{selectedArticleTitle()}</h2>
                       <p class="activity-muted">
-                        {selectedArticleSource() || "Source not recorded"} · observed processing,
+                        {selectedArticleSource() ? displaySourceName(selectedArticleSource()) : "Source not recorded"} · observed processing,
                         not publication time
                       </p>
                     </div>
@@ -1094,7 +1135,7 @@ export function ActivityPage() {
                   <p class="activity-source-line">
                     <SourceLink
                       url={selectedArticleURL()}
-                      publisher={selectedArticleSource() || "publisher"}
+                      publisher={selectedArticleSource() ? displaySourceName(selectedArticleSource()) : "publisher"}
                       title={selectedArticleTitle()}
                       original
                     />
@@ -1107,7 +1148,7 @@ export function ActivityPage() {
                   </Show>
                   <Show when={articleData() && !articleData()!.available}>
                     <p class="activity-notice warn">
-                      {articleData()?.reason || "Durable activity storage is unavailable."}
+                      {articleData()?.reason || "Processing activity is unavailable."}
                     </p>
                   </Show>
                   <Show when={articleData()?.truncated}>
@@ -1285,7 +1326,7 @@ export function ActivityPage() {
                   <p class="cap">Evidence</p>
                   <p>
                     Select a stage in the stage sequence to inspect its measured duration,
-                    provenance and bounded output summary.
+                    source and recorded results.
                   </p>
                 </div>
               }
@@ -1326,7 +1367,7 @@ export function ActivityPage() {
                           <SourceLink
                             url={url()}
                             publisher={
-                              group().latest.source_name || selectedArticleSource() || "publisher"
+                              displaySourceName(group().latest.source_name || selectedArticleSource() || "publisher")
                             }
                             title={group().latest.title || selectedArticleTitle()}
                             original
@@ -1347,11 +1388,6 @@ export function ActivityPage() {
                         </For>
                       </details>
                     </Show>
-                    <p class="activity-note">
-                      Completion here is the handler's observed result, not proof of browser
-                      delivery or a later publisher write. This view is read-only: it never
-                      generates, retries, replays or restarts work, and it makes no model calls.
-                    </p>
                     <Show when={selectedStoryID()}>
                       <a class="chip" href={globeHref(selectedStoryID())}>
                         Open the story on the globe
@@ -1364,11 +1400,7 @@ export function ActivityPage() {
           </aside>
         </div>
       </main>
-      <footer class="activity-footer">
-        Live means actual recorded observations from running agents. Capture starts when enabled;
-        earlier work and optional stages remain explicit gaps. No reprocessing or model spend is
-        triggered by viewing this page.
-      </footer>
+
     </div>
   );
 }

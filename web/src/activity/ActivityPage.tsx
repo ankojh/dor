@@ -302,19 +302,26 @@ export function ActivityPage() {
   let lastFilterKey = "";
   let lastSelectionKey = "";
 
-  const listRows = createMemo(() => reportRows(listEvents()));
+  const listRows = createMemo(() => {
+    const knownStory = reportRows(storyData()?.events ?? []).find((row) => !row.articleID && row.title !== "Story update");
+    return reportRows(listEvents()).map((row) =>
+      !row.articleID && row.title === "Story update" && row.storyID === knownStory?.storyID
+        ? { ...row, title: knownStory.title } : row,
+    );
+  });
   const pendingCount = createMemo(() => pendingEvents().length);
   const newReportCount = createMemo(() => {
     const visible = new Set(listRows().map((row) => row.key));
     return reportRows(pendingEvents()).filter((row) => !visible.has(row.key)).length;
   });
   const rowBatches = createMemo(() => {
-    const batches: { starting: boolean; rows: ReportRow[] }[] = [];
+    const batches: { starting: boolean; relinking: boolean; rows: ReportRow[] }[] = [];
     for (const row of listRows()) {
-      const starting = row.title === "Untitled report" && row.source === "Source not recorded" && !row.latest.source_id && row.startOnly;
+      const starting = row.title === "Untitled report" && !row.source && !row.latest.source_id && row.startOnly;
+      const relinking = !row.articleID && row.latest.stage === "relation";
       const previous = batches[batches.length - 1];
-      if (starting && previous?.starting) previous.rows.push(row);
-      else batches.push({ starting, rows: [row] });
+      if ((starting && previous?.starting) || (relinking && previous?.relinking)) previous!.rows.push(row);
+      else batches.push({ starting, relinking, rows: [row] });
     }
     return batches;
   });
@@ -339,7 +346,7 @@ export function ActivityPage() {
     if (direct) return direct;
     const fromEvent = [...articleEvents()].reverse().find((event) => event.title)?.title;
     if (fromEvent) return fromEvent;
-    return selectedRow()?.title || `Report ${shortID(selectedArticle() ?? "")}`;
+    return selectedRow()?.title || "Untitled report";
   });
   const selectedArticleURL = createMemo(
     () =>
@@ -808,12 +815,12 @@ export function ActivityPage() {
         onClick={() => selectReport(row.articleID, row.storyID)}
       >
         <span class="activity-report-head">
-          <span class="activity-source-name">{row.source === "Source not recorded" ? (row.latest.source_id ? displaySourceName(row.latest.source_id) : "Source not recorded") : displaySourceName(row.source)}</span>
+          <Show when={row.source}><span class="activity-source-name">{displaySourceName(row.source)}</span></Show>
           <span class="activity-muted">
             {localTime(Date.parse(row.latest.occurred_at), nowMs())}
           </span>
         </span>
-        <span class="activity-report-title">{row.title === "Untitled report" ? `Report ${shortID(row.articleID)}` : row.title}</span>
+        <span class="activity-report-title">{row.title}</span>
         <span class="activity-report-meta">
           <StatusPill view={view()} />
           <span>{stageInfo(row.latest.stage).label}</span>
@@ -977,9 +984,11 @@ export function ActivityPage() {
               >
                 <For each={rowBatches()}>
                   {(batch) => (
-                    <Show when={batch.starting} fallback={renderReport(batch.rows[0]!)}>
+                    <Show when={batch.starting || batch.relinking} fallback={renderReport(batch.rows[0]!)}>
                       <details class="activity-starting">
-                        <summary>{batch.rows.length} {batch.rows.length === 1 ? "report" : "reports"} starting…</summary>
+                        <summary>{batch.relinking
+                          ? `${batch.rows.length} ${batch.rows.length === 1 ? "story" : "stories"} · related-story work · ${compactTime(Date.parse(batch.rows[0]!.latest.occurred_at))}`
+                          : `${batch.rows.length} ${batch.rows.length === 1 ? "report" : "reports"} starting…`}</summary>
                         <For each={batch.rows}>{renderReport}</For>
                       </details>
                     </Show>
@@ -1010,7 +1019,7 @@ export function ActivityPage() {
                     <div class="activity-panel-head">
                       <div>
                         <p class="cap">Selected story</p>
-                        <h2>Story {shortID(selectedStory() ?? "")}</h2>
+                        <h2>{listRows().find((row) => !row.articleID && row.storyID === selectedStory())?.title || "Story update"}</h2>
                         <p class="activity-muted">
                           Story-level recorded events. Choose a source report to inspect its processing
                           sequence.
@@ -1061,7 +1070,7 @@ export function ActivityPage() {
                               class="activity-source-button"
                               onClick={() => selectReport(choice.id, selectedStory() ?? undefined)}
                             >
-                              <span>{choice.title || `Report ${shortID(choice.id)}`}</span>
+                              <span>{choice.title || "Untitled report"}</span>
                               <span class="activity-muted">
                                 {choice.source ? displaySourceName(choice.source) : "Source not recorded"}
                               </span>

@@ -330,6 +330,10 @@ export function reportRows(events: ActivityEvent[]): ReportRow[] {
     let url = "";
     for (const event of [...list].sort((a, b) => compareEvents(b, a))) {
       if (!title && event.title) title = event.title;
+      if (!title && !group.articleID) {
+        const headline = event.summary?.story_title || event.summary?.title;
+        if (typeof headline === "string") title = headline;
+      }
       if (!source && event.source_name) source = event.source_name;
       if (!url && event.url) url = event.url;
     }
@@ -338,8 +342,8 @@ export function reportRows(events: ActivityEvent[]): ReportRow[] {
       articleID: group.articleID,
       storyID: group.storyID,
       title:
-        title || (group.articleID ? "Untitled report" : `Story work ${shortID(group.storyID)}`),
-      source: source || (group.articleID ? "Source not recorded" : "story-level observation"),
+        title || (group.articleID ? "Untitled report" : "Story update"),
+      source: source && !/^story[-_ ]level observation$/i.test(source) ? source : "",
       url,
       latest: latestGroup.latest,
       startOnly: latestGroup.startOnly,

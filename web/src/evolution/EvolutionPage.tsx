@@ -233,6 +233,36 @@ export function EvolutionPage() {
 
   const revisionsList = createMemo(() => revisions(items()));
   const relationsList = createMemo(() => relations(items()));
+  const timelineGroups = createMemo(() => {
+    const groups: { item: TimelineItem; events: RelationEvent[] }[] = [];
+    const minutes = new Map<string, RelationEvent[]>();
+    for (const item of [...items()].reverse()) {
+      if (item.kind !== "relation" || !item.relation) {
+        groups.push({ item, events: [] });
+        continue;
+      }
+      const parsed = Date.parse(item.relation.recorded_at);
+      const minute = Number.isFinite(parsed) ? String(Math.floor(parsed / 60_000)) : item.relation.id;
+      const existing = minutes.get(minute);
+      if (existing) existing.push(item.relation);
+      else {
+        const events = [item.relation];
+        minutes.set(minute, events);
+        groups.push({ item, events });
+      }
+    }
+    return groups;
+  });
+  const otherStoryTitle = (event: RelationEvent) => {
+    if (event.redacted) return "Related story label withheld under current policy";
+    return (event.story_a === storyID() ? event.story_b_title : event.story_a_title)
+      || "Captured related-story label unavailable";
+  };
+  const relationSummary = () => {
+    const counts = new Map<string, number>();
+    for (const event of relationChanges()) counts.set(event.action, (counts.get(event.action) || 0) + 1);
+    return `Related stories: ${[...counts].map(([action, count]) => `${count} ${humanize(action).toLowerCase()}`).join(", ")}`;
+  };
   const latestRevision = createMemo(() => revisionsList()[revisionsList().length - 1] ?? null);
   const selectedRevision = createMemo(() => {
     const requested = requestedRevision();
@@ -706,8 +736,9 @@ export function EvolutionPage() {
                   <span>{compactTime(Date.parse(latestRevision()?.recorded_at || ""))}</span>
                   <div class="evolution-change-chips"><For each={latestRevision() ? changeChips(latestRevision()!, revisionsList().at(-2)) : []}>{(chip) => <span class="pill pill--muted">{chip}</span>}</For></div>
                 </button>
-                <For each={[...items()].reverse()}>
-                  {(item) => {
+                <For each={timelineGroups()}>
+                  {(group) => {
+                    const item = group.item;
                     if (item.kind === "revision" && item.revision) {
                       const revision = item.revision;
                       if (revision.revision === latestRevision()?.revision) return null;
@@ -739,17 +770,11 @@ export function EvolutionPage() {
                       const event = item.relation;
                       return (
                         <div class="evolution-point relation-point">
-                          <span class="cap">{actionLabel(event.action)}</span>
-                          <span>
-                            {event.story_a_title || shortID(event.story_a)} →{" "}
-                            {event.story_b_title || shortID(event.story_b)}
-                          </span>
-                          <span class="activity-muted">
-                            {compactTime(Date.parse(event.recorded_at))}
-                          </span>
-                          <Show when={event.redacted}>
-                            <em>Endpoint label withheld under current policy</em>
-                          </Show>
+                          <details>
+                            <summary>{group.events.length} related-story {group.events.length === 1 ? "change" : "changes"}</summary>
+                            <For each={group.events}>{(entry) => <p>{actionLabel(entry.action)} · {otherStoryTitle(entry)}{entry.unverified ? " · UNVERIFIED" : ""}</p>}</For>
+                          </details>
+                          <span class="activity-muted">{compactTime(Date.parse(event.recorded_at))}</span>
                         </div>
                       );
                     }
@@ -875,16 +900,14 @@ export function EvolutionPage() {
                                       </li>
                                     )}
                                   </For>
-                                  <For each={relationChanges()}>
-                                    {(event) => (
-                                      <li>
-                                        {actionLabel(event.action)} ·{" "}
-                                        {event.story_a_title || shortID(event.story_a)} →{" "}
-                                        {event.story_b_title || shortID(event.story_b)}
-                                        {event.unverified ? " · UNVERIFIED" : ""}
-                                      </li>
-                                    )}
-                                  </For>
+                                  <Show when={relationChanges().length > 0}>
+                                    <li><details>
+                                      <summary>{relationSummary()}</summary>
+                                      <ul><For each={relationChanges()}>
+                                        {(event) => <li>{actionLabel(event.action)} · {otherStoryTitle(event)}{event.unverified ? " · UNVERIFIED" : ""}</li>}
+                                      </For></ul>
+                                    </details></li>
+                                  </Show>
                                 </ul>
                                 <Show when={data().revision.changes.redacted}>
                                   <p class="activity-note">

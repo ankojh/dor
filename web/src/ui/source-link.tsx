@@ -21,6 +21,7 @@ export function SourceLink(props: {
   publisher: string;
   title?: string;
   original?: boolean;
+  compact?: boolean;
 }) {
   const label = () =>
     `${props.original ? "Read original" : "Read"} at ${props.publisher || "publisher"}`;
@@ -32,9 +33,10 @@ export function SourceLink(props: {
         <span
           class="source-unavailable"
           aria-disabled="true"
+          aria-label={props.compact ? "Source link unavailable" : undefined}
           title={`No safe original article URL available for ${props.publisher || "this publisher"}`}
         >
-          Source link unavailable
+          {props.compact ? "—" : "Source link unavailable"}
         </span>
       }
     >
@@ -47,7 +49,8 @@ export function SourceLink(props: {
           aria-label={name()}
           title={name()}
         >
-          {label()} <span aria-hidden="true">↗</span>
+          <Show when={!props.compact}>{label()} </Show>
+          <span aria-hidden="true">↗</span>
         </a>
       )}
     </Show>

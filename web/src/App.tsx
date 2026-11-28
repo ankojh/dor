@@ -955,7 +955,7 @@ export function App() {
       return displayRows().length;
     },
     getScrollElement: () => scrollElement,
-    estimateSize: () => 132,
+    estimateSize: () => 88,
     overscan: 10,
   });
 
@@ -3026,6 +3026,17 @@ export function App() {
                         const place = wirePlace(row, story?.place);
                         const provenance = wireMetadataProvenance(row);
                         const isNew = freshKeys().has(item.item.key);
+                        const timestamp = Number(row.at) * 1000;
+                        const observed = !(timestamp > 0 && timestamp <= item.item.receivedAt);
+                        // Recent `at` can also be a server fetch-time fallback. Only
+                        // a date older than a week reliably identifies back-catalog.
+                        const archive =
+                          !observed && item.item.receivedAt - timestamp > 7 * 86400_000;
+                        const timeTitle = observed
+                          ? `Seen ${displayDateTime(item.item.receivedAt)}`
+                          : archive
+                            ? `Published ${displayDateTime(timestamp)}`
+                            : `Publication time, or when Dor first saw it if the source gave none: ${displayDateTime(timestamp)}`;
                         const tooltip = [
                           row.title,
                           place.title,
@@ -3048,46 +3059,53 @@ export function App() {
                                 <Show when={isNew}>
                                   <span class="new-badge">New</span>
                                 </Show>
-                                <span class="title">{row.title || "Untitled article"}</span>
-                              </span>
-                              <span class="article-meta">
-                                <span class="ws">{wireSourceName(row)}</span>
-                                <span aria-hidden="true"> · </span>
-                                <span>{place.text}</span>
-                                <span aria-hidden="true"> · </span>
-                                <time
-                                  title={displayDateTime(wirePublishMs(row, item.item.receivedAt))}
-                                  aria-label={`Published ${displayDateTime(wirePublishMs(row, item.item.receivedAt))}`}
-                                >
-                                  {displayWireTime(row, item.item.receivedAt)}
-                                </time>
-                                <Show when={provenance.approx}>
-                                  <span class="approx" title={provenance.title}>
-                                    {" "}
-                                    · ≈ approx
+                                <Show when={archive}>
+                                  <span class="pill pill--muted wr-archive">Archive</span>{" "}
+                                </Show>
+                                <Show when={provenance.place}>
+                                  <span class="wr-approx" title={provenance.title}>
+                                    Approx. location ·{" "}
                                   </span>
                                 </Show>
+                                <span class="title">{row.title || "Untitled article"}</span>
                               </span>
                             </button>
-                            <div class="wr-source">
-                              <SourceLink
-                                url={row.url}
-                                publisher={wireSourceName(row)}
-                                title={row.title}
-                              />
+                            <div class="article-meta">
+                              <span class="ws" title={wireSourceName(row)}>
+                                {wireSourceName(row)}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span class="wr-place" title={place.title}>
+                                {place.text}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <time title={timeTitle} aria-label={timeTitle}>
+                                {archive
+                                  ? `Published ${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" }).format(timestamp)}`
+                                  : `${observed ? "Seen " : ""}${displayWireTime(row, item.item.receivedAt)}`}
+                              </time>
+                              <span class="wr-source">
+                                <SourceLink
+                                  url={row.url}
+                                  publisher={wireSourceName(row)}
+                                  title={row.title}
+                                  compact
+                                />
+                              </span>
+                              <Show when={location}>
+                                <button
+                                  class="wr-globe"
+                                  disabled={!globe().ready}
+                                  onClick={() => {
+                                    if (location) liveGlobe?.setView([location.lng, location.lat], 5);
+                                  }}
+                                  aria-label={`Show location of ${row.title || "article"} on globe`}
+                                  title={`Show location of ${row.title || "article"} on globe`}
+                                >
+                                  ◎
+                                </button>
+                              </Show>
                             </div>
-                            <Show when={location}>
-                              <button
-                                class="wr-globe"
-                                disabled={!globe().ready}
-                                onClick={() => {
-                                  if (location) liveGlobe?.setView([location.lng, location.lat], 5);
-                                }}
-                                title={`Show location of ${row.title || "article"} on globe`}
-                              >
-                                Show on globe
-                              </button>
-                            </Show>
                             <Show when={prompts().length > 0 && activeScore(row) > 0}>
                               <span class="match-score">
                                 {isApproxMatch(row) ? "≈" : "·"} {activeScore(row).toFixed(2)}

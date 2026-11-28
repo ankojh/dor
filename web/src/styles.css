@@ -1890,27 +1890,26 @@ body {
   border-bottom: 1px solid var(--line);
 }
 .wr-body {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 16px;
-  padding: 13px 16px;
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-4);
   width: 100%;
-  min-height: 122px;
+  min-height: 88px;
   color: var(--text);
 }
 .wr-body:hover {
   background: rgba(94, 242, 255, 0.035);
 }
 .wr-select {
-  flex: 1 0 100%;
   min-width: 0;
-  display: grid;
-  gap: 7px;
+  display: block;
   text-align: left;
 }
 .headline-line {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   font-size: var(--fs-md);
   line-height: 1.4;
 }
@@ -1918,7 +1917,11 @@ body {
   overflow-wrap: anywhere;
 }
 .article-meta {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  white-space: nowrap;
   color: var(--text-2);
   font-size: var(--fs-xs);
   line-height: 1.5;
@@ -1926,14 +1929,25 @@ body {
 .article-meta time {
   font: var(--fs-xs) var(--ui);
 }
-.wr-source {
+.article-meta .ws,
+.wr-place {
+  overflow: hidden;
+  text-overflow: ellipsis;
   min-width: 0;
 }
+.article-meta .ws { max-width: 22%; }
+.wr-place { flex: 1; }
+.wr-approx { color: var(--muted); font-size: var(--fs-xs); }
+.wr-archive.pill { padding: 0 var(--sp-1); margin-right: var(--sp-1); vertical-align: 1px; }
+.wr-source { flex: none; }
+.wr-source .source-unavailable { color: var(--muted); }
 .wr-source .source-link,
 .wr-globe {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
+  min-height: 28px;
+  min-width: 28px;
+  justify-content: center;
 }
 .wr-globe {
   color: var(--text-2);
@@ -2460,9 +2474,9 @@ details[open] > summary {
     font-size: var(--fs-xs);
   }
   .wr-body {
-    padding: 9px 12px;
-    min-height: 112px;
-    gap: 0 16px;
+    padding: var(--sp-2) var(--sp-3);
+    min-height: 96px;
+    gap: var(--sp-1);
   }
   .headline-line {
     font-size: var(--fs-md);
@@ -2476,7 +2490,8 @@ details[open] > summary {
   }
   .wr-source .source-link,
   .wr-globe {
-    min-height: 40px;
+    min-height: 32px;
+    min-width: 32px;
   }
   .stage .tl {
     left: 12px;

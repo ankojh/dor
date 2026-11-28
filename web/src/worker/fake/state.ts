@@ -1080,7 +1080,7 @@ export class FakeWorld {
     this.storyUpdatedAt[index] = nowSec;
     this.markStoryDirty(index);
 
-    // Rate-limit ripples to the ring buffer's capacity/lifetime (~14/s), and
+    // Rate-limit ripples to the ring buffer's capacity/lifetime, and
     // mute stories outside the focused thread.
     if (this.rippleBudget >= 1 && (this.focusIndex === null || this.focusThread.has(index))) {
       this.rippleBudget -= 1;

@@ -63,7 +63,13 @@ function story(overrides: StoryOverrides): Story {
     firstSeen: overrides.firstSeen ?? BigInt(Math.floor(EPOCH / 1000) - 60),
     updatedAt: overrides.updatedAt ?? BigInt(Math.floor(EPOCH / 1000)),
     locations: overrides.locations ?? [
-      { name: `Place ${storySeq}`, lat: 10 + storySeq, lon: 20 + storySeq, role: 0, precision: 2 },
+      {
+        name: `Place ${storySeq}`,
+        lat: -80 + (storySeq % 160),
+        lon: -170 + (storySeq % 340),
+        role: 0,
+        precision: 2,
+      },
     ],
   } as unknown as Story;
 }
@@ -420,6 +426,40 @@ describe("LiveState ripples over a long-running session", () => {
     });
     state.apply(wireDelta(2, wireRow({ storyId: "a" })));
     const patch = state.flush(EPOCH)!;
+    expect(patch.stream.ripples).toHaveLength(0);
+    expect(patch.wire).toHaveLength(1);
+    expect(Array.from(patch.storyStates.dimmed)).toEqual([1]);
+    state.setFilters({
+      categories: [],
+      regions: [],
+      minSources: 0,
+      lang: [],
+      sources: [],
+      lat: 0,
+      lon: 0,
+      radiusKm: 0,
+    });
+    expect(state.flush(EPOCH)?.stream.ripples ?? []).toHaveLength(0);
+    state.apply(wireDelta(3, wireRow({ storyId: "a", category: 5 })));
+    expect(state.flush(EPOCH)!.stream.ripples).toHaveLength(1);
+  });
+
+  it("does not pulse a filtered article without a story", () => {
+    const state = new LiveState(EPOCH);
+    state.snapshot([], [], [], 1);
+    state.setFilters({
+      categories: [1],
+      regions: [],
+      minSources: 0,
+      lang: [],
+      sources: [],
+      lat: 0,
+      lon: 0,
+      radiusKm: 0,
+    });
+    state.apply(wireDelta(2, wireRow({ storyId: "unknown", category: 2 })));
+    const patch = state.flush(EPOCH)!;
+    expect(patch.wire).toHaveLength(1);
     expect(patch.stream.ripples).toHaveLength(0);
   });
 });

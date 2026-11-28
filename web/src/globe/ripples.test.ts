@@ -24,20 +24,21 @@ describe("RippleRingBuffer", () => {
     expect(new RippleRingBuffer().snapshot()).toHaveLength(20);
   });
 
-  it("never truncates a live ripple: a full buffer drops a distinct-cell pulse", () => {
+  it("evicts the oldest live ripple for a distinct-cell arrival when full", () => {
     const buffer = new RippleRingBuffer();
     fill(buffer, 20);
     const before = buffer.snapshot();
-    const dropped = buffer.spawn({
+    const [replacement] = buffer.spawn({
       lng: cellLng(20),
       lat: 0,
       category: 1,
       spawnAt: 100.3,
       storyIndex: 20,
     });
-    expect(dropped).toEqual([]);
+    expect(replacement!.slot).toBe(0);
+    expect(replacement!.storyIndex).toBe(20);
     expect(buffer.active(100.3)).toHaveLength(20);
-    expect(buffer.snapshot()).toEqual(before);
+    expect(buffer.snapshot().slice(1)).toEqual(before.slice(1));
   });
 
   it("counts only ripples younger than the lifetime as active", () => {

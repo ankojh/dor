@@ -3,6 +3,8 @@ import { Show } from "solid-js";
 /** Only explicit, absolute web URLs may become original-source actions. */
 export function safeArticleURL(value: string | undefined): string | undefined {
   const url = value?.trim();
+  // Reject control characters explicitly: URL parsing may otherwise normalize them.
+  // eslint-disable-next-line no-control-regex
   if (!url || !/^https?:\/\//i.test(url) || /[\u0000-\u0020\u007f]/.test(url)) return;
   try {
     const parsed = new URL(url);

@@ -82,11 +82,14 @@ export class LiveState {
   private dimmedLinks = new Set<number>();
   private pendingArrivals = new Map<string, { row: WireRow; receivedAt: number }>();
   private rippleUpdates = new Map<number, RippleSlotState>();
-  private markerOwners = new Map<number, {
-    lng: number;
-    lat: number;
-    articles: Map<string, WireRow>;
-  }>();
+  private markerOwners = new Map<
+    number,
+    {
+      lng: number;
+      lat: number;
+      articles: Map<string, WireRow>;
+    }
+  >();
   private readonly ripples = new RippleRingBuffer();
   private filters: WireFilters | null = null;
   private prompts: string[] = [];
@@ -268,6 +271,14 @@ export class LiveState {
       const row = pending.row;
       const story = this.stories.get(row.storyId);
       const location = wireLocation(row) ?? (story ? storyLocation(story) : null);
+      const index = this.storySlots.get(row.storyId);
+      if (
+        (index !== undefined && !this.storyMatches(this.entries[index]!)) ||
+        !this.arrivalMatches(row, location)
+      ) {
+        this.pendingArrivals.delete(key);
+        continue;
+      }
       if (!location) continue;
       this.pendingArrivals.delete(key);
       for (const slot of this.ripples.spawn({
@@ -501,10 +512,11 @@ export class LiveState {
     if (index === undefined) return;
     // A metadata correction may have reassigned an owner since spawn. Never
     // leave a marker sampling this slot after it is freed/reused.
-    for (const slot of this.ripples.snapshot()) if (slot.storyIndex === index) {
-      this.rippleUpdates.set(slot.slot, this.ripples.remove(slot.slot));
-      this.markerOwners.delete(slot.slot);
-    }
+    for (const slot of this.ripples.snapshot())
+      if (slot.storyIndex === index) {
+        this.rippleUpdates.set(slot.slot, this.ripples.remove(slot.slot));
+        this.markerOwners.delete(slot.slot);
+      }
     for (const [key, link] of this.links) if (link.a === id || link.b === id) this.removeLink(key);
     const old = this.entries[index]!;
     this.storyOps.set(index, {
@@ -722,28 +734,9 @@ export class LiveState {
   }
 
   private refreshMatches(): void {
-    const f = this.filters;
     for (const entry of this.entries) {
       if (!entry) continue;
-      const story = entry.story;
-      let match =
-        (!this.prompts.length || Boolean(this.promptMatches.get(story.id)?.size)) &&
-        (!f ||
-          ((!f.categories.length || f.categories.includes(story.category)) &&
-            story.sourceCount >= f.minSources));
-      if (match && f?.regions.length)
-        match = f.regions.some((region) =>
-          story.locations.some((p) => p.name.toLowerCase().includes(region.toLowerCase())),
-        );
-      if (match && f && f.radiusKm > 0) {
-        const rad = Math.PI / 180;
-        const dlat = (entry.lat - f.lat) * rad,
-          dlon = (entry.lng - f.lon) * rad;
-        const a =
-          Math.sin(dlat / 2) ** 2 +
-          Math.cos(entry.lat * rad) * Math.cos(f.lat * rad) * Math.sin(dlon / 2) ** 2;
-        match = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a))) <= f.radiusKm;
-      }
+      const match = this.storyMatches(entry);
       const dim = match ? 0 : 1;
       if (this.dimmedStories.has(entry.index) !== Boolean(dim)) {
         this.storyDims.set(entry.index, dim);
@@ -767,34 +760,71 @@ export class LiveState {
       if (slot.storyIndex < 0) this.rippleUpdates.set(slot.slot, { ...slot });
   }
 
+  private storyMatches(entry: LiveStory): boolean {
+    const f = this.filters;
+    const story = entry.story;
+    let match =
+      (!this.prompts.length || Boolean(this.promptMatches.get(story.id)?.size)) &&
+      (!f ||
+        ((!f.categories.length || f.categories.includes(story.category)) &&
+          story.sourceCount >= f.minSources));
+    if (match && f?.regions.length)
+      match = f.regions.some((region) =>
+        story.locations.some((p) => p.name.toLowerCase().includes(region.toLowerCase())),
+      );
+    if (match && f && f.radiusKm > 0) {
+      const rad = Math.PI / 180;
+      const dlat = (entry.lat - f.lat) * rad,
+        dlon = (entry.lng - f.lon) * rad;
+      const a =
+        Math.sin(dlat / 2) ** 2 +
+        Math.cos(entry.lat * rad) * Math.cos(f.lat * rad) * Math.sin(dlon / 2) ** 2;
+      match = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a))) <= f.radiusKm;
+    }
+    return match;
+  }
+
   private markerMatches(slot: RippleSlotState): boolean {
     const marker = this.markerOwners.get(slot.slot);
     if (!marker) return false;
+    return [...marker.articles.values()].some((row) => this.arrivalMatches(row, slot));
+  }
+
+  private arrivalMatches(row: WireRow, location: { lat: number; lng: number } | null): boolean {
     const f = this.filters;
-    if (f && f.radiusKm > 0) {
+    if (location && f && f.radiusKm > 0) {
       const rad = Math.PI / 180;
-      const a = Math.sin((slot.lat - f.lat) * rad / 2) ** 2 +
-        Math.cos(slot.lat * rad) * Math.cos(f.lat * rad) *
-        Math.sin((slot.lng - f.lon) * rad / 2) ** 2;
+      const a =
+        Math.sin(((location.lat - f.lat) * rad) / 2) ** 2 +
+        Math.cos(location.lat * rad) *
+          Math.cos(f.lat * rad) *
+          Math.sin(((location.lng - f.lon) * rad) / 2) ** 2;
       if (2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a))) > f.radiusKm) return false;
     }
-    return [...marker.articles.values()].some((row) => {
-      const story = this.stories.get(row.storyId);
-      if (this.prompts.length && !this.prompts.some((prompt) =>
-        (row.promptScores[prompt] ?? 0) >= 0.5 ||
-        this.promptMatches.get(row.storyId)?.has(prompt),
-      )) return false;
-      if (f?.categories.length && !f.categories.includes(row.category)) return false;
-      if (f && (story?.sourceCount ?? 1) < f.minSources) return false;
-      if (f?.regions.length) {
-        const places = [row.place, row.country, ...(story?.locations.map((p) => p.name) ?? [])];
-        if (!f.regions.some((region) => places.some((place) =>
-          place.toLowerCase().includes(region.toLowerCase()),
-        ))) return false;
-      }
-      return true;
-    });
+    const story = this.stories.get(row.storyId);
+    if (
+      this.prompts.length &&
+      !this.prompts.some(
+        (prompt) =>
+          (row.promptScores[prompt] ?? 0) >= 0.5 ||
+          this.promptMatches.get(row.storyId)?.has(prompt),
+      )
+    )
+      return false;
+    if (f?.categories.length && !f.categories.includes(row.category)) return false;
+    if (f && (story?.sourceCount ?? 1) < f.minSources) return false;
+    if (f?.regions.length) {
+      const places = [row.place, row.country, ...(story?.locations.map((p) => p.name) ?? [])];
+      if (
+        !f.regions.some((region) =>
+          places.some((place) => place.toLowerCase().includes(region.toLowerCase())),
+        )
+      )
+        return false;
+    }
+    return true;
   }
+
   flush(now = Date.now()): WorkerPatch | null {
     if (!this.init) return null;
     this.resolveArrivals(now);
@@ -831,7 +861,8 @@ export class LiveState {
         ...slot,
         // -2 is a dimmed article/mixed cell; neither sentinel reads a texel.
         storyIndex: slot.storyIndex < 0 && !this.markerMatches(slot) ? -2 : slot.storyIndex,
-        mercHi: [hx, hy], mercLo: [lx, ly],
+        mercHi: [hx, hy],
+        mercLo: [lx, ly],
       });
     }
     const patch: WorkerPatch = {

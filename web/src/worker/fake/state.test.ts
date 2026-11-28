@@ -279,15 +279,15 @@ describe("FakeWorld stream", () => {
     const world = makeWorld();
     world.flush(NOW);
     let rippleWrites = 0;
-    for (let frame = 0; frame < 40; frame++) {
+    for (let frame = 0; frame < 1200; frame++) {
       const now = NOW + 1000 + frame * 50;
       world.advance(now, 50);
       const patch = world.flush(now);
       rippleWrites += patch?.ripples.length ?? 0;
     }
-    // ~14 spawns/s over 2 s; merges add one write each, so stay well below 40.
-    expect(rippleWrites).toBeLessThan(36);
-    expect(rippleWrites).toBeGreaterThan(0);
+    // A minute of arrivals should consume roughly capacity/lifetime tokens.
+    expect(rippleWrites).toBeGreaterThanOrEqual(19);
+    expect(rippleWrites).toBeLessThanOrEqual(20);
   });
 
   it("returns a patch with parallel arrays, then null on a second flush", () => {

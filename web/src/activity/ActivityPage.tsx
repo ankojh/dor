@@ -1,3 +1,4 @@
+import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   ActivityHTTPError,
@@ -394,7 +395,7 @@ export function ActivityPage() {
     return destinationStory ? `/?story=${encodeURIComponent(destinationStory)}` : "/";
   };
 
-  const syncURL = (): void => {
+  const currentHref = (): string => {
     const params = new URLSearchParams();
     if (selectedArticle()) params.set("article", selectedArticle()!);
     if (selectedStory()) params.set("story", selectedStory()!);
@@ -403,7 +404,11 @@ export function ActivityPage() {
     if (query()) params.set("q", query());
     if (back()) params.set("back", back()!);
     const search = params.toString();
-    const next = `/activity${search ? `?${search}` : ""}`;
+    return `/activity${search ? `?${search}` : ""}`;
+  };
+
+  const syncURL = (): void => {
+    const next = currentHref();
     if (`${window.location.pathname}${window.location.search}` !== next) {
       window.history.replaceState(null, "", next);
     }
@@ -738,20 +743,12 @@ export function ActivityPage() {
 
   return (
     <div class="activity-page">
-      <header class="activity-topbar">
-        <a class="brand" href={globeHref()}>
-          <span class="mark" />
-          <span class="word">DOR</span>
-        </a>
-        <nav class="activity-nav" aria-label="Sections">
-          <a class="activity-nav-link current" href="/activity" aria-current="page">
-            Processing
-          </a>
-        </nav>
-        <a class="activity-back" href={globeHref()}>
-          ← Back to globe
-        </a>
-      </header>
+      <AppHeader
+        active="processing"
+        globeHref={globeHref()}
+        processingHref={currentHref()}
+        evolutionHref={evolutionHref(selectedStoryID() || selectedStory())}
+      />
 
       <main class="activity-shell">
         <section class="activity-intro" aria-labelledby="activity-title">
@@ -1083,9 +1080,6 @@ export function ActivityPage() {
                     <div class="activity-report-actions">
                       <a class="chip" href={globeHref(selectedStoryID())}>
                         Open on globe
-                      </a>
-                      <a class="chip" href={globeHref()}>
-                        Back to globe
                       </a>
                       <Show when={selectedStoryID()}>
                         {(storyId) => (

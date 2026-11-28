@@ -22,6 +22,7 @@ import { arrivalBars, arrivalRate, RECENT_IDENTITY_LIMIT } from "./live/wire-arr
 import { matchesSourceFilter, sourceFilterIds } from "./live/source-names";
 import { nextTabStop } from "./ui/focus";
 import { channelLabel } from "./ui/labels";
+import { AppHeader } from "./ui/app-header";
 import { SourceLink, safeArticleURL } from "./ui/source-link";
 import {
   localClock,
@@ -2331,28 +2332,17 @@ export function App() {
       class={`app3 ${sidePanelOpen() ? "drawer-open" : ""} ${wireOpen() ? "wire-open" : ""}`}
       style={{ "--feed-chrome": paused() ? "156px" : "110px" }}
     >
-      <header class="topbar">
-        <div class="brand">
-          <span class="mark" />
-          <span class="word">DOR</span>
-        </div>
-        <nav class="topbar-nav" aria-label="Sections">
-          <a
-            class="activity-nav-link"
-            href={processingHref(
-              focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
-              focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
-            )}
-            onClick={() =>
-              openProcessing(
-                focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
-                focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
-              )
-            }
-          >
-            Processing
-          </a>
-        </nav>
+      <AppHeader
+        active="globe"
+        globeHref={`${location.pathname}${location.search}${location.hash}`}
+        processingHref={processingHref(
+          focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
+          focusedSource()?.article.article_id ?? selectedItem()?.row.articleId ?? null,
+        )}
+        evolutionHref={evolutionHref(focus()?.storyId ?? selectedItem()?.row.storyId ?? null)}
+        onProcessing={() => openProcessing(focus()?.storyId ?? selectedItem()?.row.storyId ?? null)}
+        onEvolution={() => openEvolution(focus()?.storyId ?? selectedItem()?.row.storyId ?? null)}
+      >
         <button
           class={`live pill pill--${connection() === "online" ? (health().ok === false ? "warn" : "ok") : connection() === "offline" ? "danger" : "warn"}`}
           aria-expanded={statusOpen()}
@@ -2546,7 +2536,7 @@ export function App() {
             </Show>
           </button>
         </div>
-      </header>
+      </AppHeader>
 
       <Show when={filterPanelOpen()}>
         <section
@@ -2854,9 +2844,6 @@ export function App() {
               : connectionStatus().body}
           </p>
           <p class="scope-note">
-            Local {clock().zone} · {clock().text}
-          </p>
-          <p class="scope-note">
             {arrivalAgeLabel()}. Connectivity does not mean every source publishes continuously.
           </p>
           <span class={`health ${healthClass(health())}`}>{healthLabel(health())}</span>
@@ -2894,7 +2881,7 @@ export function App() {
         </section>
       </Show>
 
-      <aside id="live-wire" class={`wire mobile-tab-${mobileTab()}`} aria-label="Live wire">
+      <aside id="live-wire" class={`wire mobile-tab-${mobileTab()}`} aria-label="Latest news">
         <div class="mobile-tabs" role="tablist" aria-label="News sections">
           <For each={["wire", "threads", "near", "alerts"] as const}>
             {(tab) => (
@@ -2907,7 +2894,7 @@ export function App() {
                 }}
               >
                 {tab === "wire"
-                  ? "Latest"
+                  ? "Latest news"
                   : tab === "threads"
                     ? "Threads"
                     : tab === "near"
@@ -2974,9 +2961,6 @@ export function App() {
                   {connection() === "online" && wireRows().length > 0
                     ? "Connected to the live stream. New articles appear as configured sources publish."
                     : connectionStatus().body}
-                </p>
-                <p class="scope-note">
-                  Local {clock().zone} · {clock().text}
                 </p>
               </div>
             }
@@ -3218,16 +3202,16 @@ export function App() {
         <div class="tr">
           <button
             class="ibtn wire-toggle"
-            aria-label="Live wire"
+            aria-label="Latest news"
             aria-expanded={wireOpen()}
             aria-controls="live-wire"
-            title="Live wire"
+            title="Latest news"
             onClick={() => {
               if (!wireOpen() && window.matchMedia("(max-width: 780px)").matches) clearFocus();
               setWireOpen((open) => !open);
             }}
           >
-            Wire
+            Latest news
           </button>
           <Show when={focus() && !sidePanelOpen()}>
             <button class="chip" onClick={() => setSidePanelOpen(true)}>
@@ -3238,15 +3222,15 @@ export function App() {
             class="chip"
             aria-expanded={layersOpen()}
             aria-controls="map-layers"
-            aria-label="Layers and history"
-            title="Layers and history"
+            aria-label="Layers and time"
+            title="Layers and time"
             onClick={() => {
               setLayersOpen(!layersOpen());
               setStatusOpen(false);
               setFilterPanelOpen(false);
             }}
           >
-            Layers &amp; history
+            Layers &amp; time
           </button>
         </div>
         <Show when={layersOpen()}>
@@ -3254,13 +3238,13 @@ export function App() {
             id="map-layers"
             class="layers glass"
             role="region"
-            aria-label="Layers and history"
+            aria-label="Layers and time"
           >
             <div class="disclosure-head">
-              <h2>Layers &amp; history</h2>
+              <h2>Layers &amp; time</h2>
               <button
                 class="text-btn"
-                aria-label="Close layers and history"
+                aria-label="Close layers and time"
                 onClick={() => setLayersOpen(false)}
               >
                 Close ×

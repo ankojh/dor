@@ -1,3 +1,4 @@
+import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   HistoryHTTPError,
@@ -325,14 +326,18 @@ export function EvolutionPage() {
     return `/activity${params.toString() ? `?${params.toString()}` : ""}`;
   };
 
-  const syncURL = (): void => {
+  const currentHref = (): string => {
     const params = new URLSearchParams();
     if (storyID()) params.set("story", storyID()!);
     if (revisionInvalid()) params.set("revision", revisionInvalid()!);
     else if (requestedRevision()) params.set("revision", String(requestedRevision()));
     if (back()) params.set("back", back()!);
     const search = params.toString();
-    const next = `/evolution${search ? `?${search}` : ""}`;
+    return `/evolution${search ? `?${search}` : ""}`;
+  };
+
+  const syncURL = (): void => {
+    const next = currentHref();
     if (`${window.location.pathname}${window.location.search}` !== next) {
       window.history.replaceState(null, "", next);
     }
@@ -597,23 +602,12 @@ export function EvolutionPage() {
 
   return (
     <div class="activity-page evolution-page">
-      <header class="activity-topbar">
-        <a class="brand" href={globeHref()}>
-          <span class="mark" />
-          <span class="word">DOR</span>
-        </a>
-        <nav class="activity-nav" aria-label="Sections">
-          <a class="activity-nav-link" href={processingHref()}>
-            Processing
-          </a>
-          <a class="activity-nav-link current" href="/evolution" aria-current="page">
-            Story evolution
-          </a>
-        </nav>
-        <a class="activity-back" href={globeHref()}>
-          ← Back to globe
-        </a>
-      </header>
+      <AppHeader
+        active="evolution"
+        globeHref={globeHref()}
+        processingHref={processingHref()}
+        evolutionHref={currentHref()}
+      />
 
       <main class="activity-shell">
         <section class="activity-intro" aria-labelledby="evolution-title">

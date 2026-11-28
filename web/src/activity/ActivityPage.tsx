@@ -77,7 +77,7 @@ function readLocation(): LocationState {
 }
 
 function StatusPill(props: { view: OutcomeView }) {
-  return <span class={`activity-pill tone-${props.view.tone}`}>{props.view.label}</span>;
+  return <span class={`pill pill--${props.view.tone === "bad" ? "danger" : props.view.tone}`}>{props.view.label}</span>;
 }
 
 function CoverageBox(props: { coverage: ActivityCoverage; serverTime: number }) {
@@ -781,7 +781,7 @@ export function ActivityPage() {
         </section>
 
         <div class="activity-statusbar">
-          <span class={`activity-connection ${connection()}`}>{connectionText()}</span>
+          <span class={`pill pill--${connection() === "live" ? (paused() ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}`}>{connectionText()}</span>
           <span class="activity-muted">{freshnessText()}</span>
           <span class="sr-only" aria-live="polite">
             {connectionText()}

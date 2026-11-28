@@ -1,3 +1,5 @@
+@import "./tokens.css";
+
 /* Dor globe spike — product palette from ui-designs/assets/dor.css. */
 :root {
   color-scheme: dark;
@@ -8,7 +10,7 @@
   --line-strong: rgba(120, 200, 255, 0.28);
   --text: #e8f3ff;
   --text-2: #9fb3cf;
-  --text-3: #7d92b2;
+  --text-3: #9aacc7;
   --accent: #5ef2ff;
   --c-economy: #ffc25c;
   --c-disaster: #ff7a45;
@@ -56,7 +58,7 @@ body {
 }
 .cap {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--text-3);
@@ -65,7 +67,7 @@ body {
 .glass {
   background: linear-gradient(180deg, rgba(14, 24, 46, 0.78), rgba(7, 12, 26, 0.78));
   border: 1px solid var(--line-strong);
-  border-radius: 14px;
+  border-radius: var(--r-md);
   backdrop-filter: blur(16px);
   box-shadow:
     0 10px 40px rgba(0, 0, 0, 0.45),
@@ -95,7 +97,7 @@ body {
 .brand .mark {
   width: 22px;
   height: 22px;
-  border-radius: 50%;
+  border-radius: var(--r-pill);
   border: 1.5px solid var(--accent);
   box-shadow:
     0 0 12px rgba(94, 242, 255, 0.55),
@@ -106,34 +108,33 @@ body {
   content: "";
   position: absolute;
   inset: 5px;
-  border-radius: 50%;
+  border-radius: var(--r-pill);
   background: var(--accent);
   box-shadow: 0 0 8px var(--accent);
 }
 .brand .word {
   font-weight: 600;
   letter-spacing: 0.32em;
-  font-size: 15px;
+  font-size: var(--fs-md);
 }
 
 .live {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: 0.14em;
-  color: #ff8a9c;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
+  color: var(--danger);
 }
 .live::before {
   content: "";
   width: 7px;
   height: 7px;
-  border-radius: 50%;
-  background: #ff4f6e;
+  border-radius: var(--r-pill);
+  background: var(--danger);
   box-shadow:
-    0 0 0 3px rgba(255, 79, 110, 0.18),
-    0 0 10px #ff4f6e;
+    0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent),
+    0 0 10px var(--danger);
 }
 
 .chip {
@@ -141,13 +142,12 @@ body {
   align-items: center;
   height: 26px;
   padding: 0 10px;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--line-strong);
   background: rgba(8, 14, 28, 0.75);
   color: var(--text-2);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  letter-spacing: 0.1em;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
   white-space: nowrap;
 }
 .chip.focus {
@@ -156,17 +156,15 @@ body {
 }
 .hint {
   margin-left: 4px;
-  font-family: var(--mono);
-  font-size: 10px;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
   color: var(--text-3);
-  letter-spacing: 0.06em;
   white-space: nowrap;
 }
 .counts {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--text-3);
-  letter-spacing: 0.06em;
   white-space: nowrap;
 }
 
@@ -191,7 +189,7 @@ body {
 }
 .focus-card h1 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-lg);
   line-height: 1.25;
   letter-spacing: -0.01em;
   font-weight: 600;
@@ -199,10 +197,8 @@ body {
 .focus-card .facts {
   display: flex;
   gap: 12px;
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--text-3);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
 }
 .focus-card .facts b {
   color: var(--text-2);
@@ -223,20 +219,18 @@ body {
   align-items: center;
 }
 .focus-card .link .k {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
   color: var(--c);
-  text-transform: uppercase;
 }
 .focus-card .link .t {
-  font-size: 12.5px;
+  font-size: var(--fs-sm);
   line-height: 1.32;
   color: var(--text);
 }
 .focus-card .link .sbar {
-  font-family: var(--mono);
-  font-size: 10px;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
   color: var(--text-2);
   text-align: right;
 }
@@ -244,7 +238,7 @@ body {
   display: block;
   height: 3px;
   margin-top: 3px;
-  border-radius: 2px;
+  border-radius: var(--r-sm);
   background: var(--c);
   box-shadow: 0 0 6px var(--c);
 }
@@ -252,10 +246,10 @@ body {
   width: 24px;
   height: 24px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: var(--r-sm);
   background: none;
   color: var(--text-3);
-  font-size: 15px;
+  font-size: var(--fs-md);
   line-height: 1;
   cursor: pointer;
 }
@@ -275,7 +269,7 @@ body {
   gap: 6px;
   padding: 12px 14px;
   width: 224px;
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
 .legend-grid {
@@ -288,13 +282,13 @@ body {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 11.5px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
 .legend-item .dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--r-pill);
   background: var(--c);
   box-shadow: 0 0 6px var(--c);
 }
@@ -312,8 +306,8 @@ body {
   display: flex;
   gap: 10px;
   align-items: center;
-  font-family: var(--mono);
-  font-size: 9.5px;
+  font-family: var(--ui);
+  font-size: var(--fs-xs);
   color: var(--text-3);
 }
 .strength-key span {
@@ -333,9 +327,8 @@ body {
   right: 20px;
   bottom: 18px;
   z-index: 30;
-  font-size: 10px;
+  font-size: var(--fs-xs);
   color: var(--text-3);
-  letter-spacing: 0.04em;
   text-shadow: 0 1px 6px #000;
 }
 
@@ -347,12 +340,12 @@ body {
   z-index: 60;
   max-width: 720px;
   padding: 16px 18px;
-  border: 1px solid rgba(255, 79, 110, 0.6);
-  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 60%, transparent);
+  border-radius: var(--r-md);
   background: rgba(20, 6, 12, 0.94);
   color: #ffd9e0;
-  font-family: var(--mono);
-  font-size: 12px;
+  font-family: var(--ui);
+  font-size: var(--fs-sm);
   white-space: pre-wrap;
 }
 .spike-debug {
@@ -365,10 +358,10 @@ body {
   overflow: auto;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: rgba(3, 5, 11, 0.9);
   color: var(--text-2);
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
 }
 
 .maplibregl-ctrl-attrib {

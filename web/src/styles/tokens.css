@@ -1,0 +1,28 @@
+/* Shared type, spacing, shape and semantic status foundations. */
+:root {
+  --fs-xs: 11px;
+  --fs-sm: 12.5px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 28px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-pill: 999px;
+  --ok: #8ff6cf;
+  --ok-bg: rgba(69, 240, 166, 0.1);
+  --warn: #ffd293;
+  --warn-bg: rgba(255, 194, 92, 0.1);
+  --danger: #ff9aaf;
+  --danger-bg: rgba(255, 79, 110, 0.1);
+  --info: var(--accent);
+  --info-bg: rgba(94, 242, 255, 0.1);
+  --muted: #b4c5dc;
+  --muted-bg: rgba(159, 179, 207, 0.1);
+}

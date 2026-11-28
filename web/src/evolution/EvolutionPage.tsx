@@ -653,7 +653,7 @@ export function EvolutionPage() {
 
         <Show when={storyID()}>
           <div class="activity-statusbar">
-            <span class="activity-connection">
+            <span class={`pill pill--${historyError() ? "warn" : historyLoading() ? "muted" : "info"}`}>
               {historyLoading()
                 ? "Reading retained history"
                 : historyError() && items().length === 0

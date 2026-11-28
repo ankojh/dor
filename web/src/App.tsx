@@ -2354,7 +2354,7 @@ export function App() {
           </a>
         </nav>
         <button
-          class={`live ${connection() === "online" ? "" : "muted-live"} ${connection()}`}
+          class={`live pill pill--${connection() === "online" ? (health().ok === false ? "warn" : "ok") : connection() === "offline" ? "danger" : "warn"}`}
           aria-expanded={statusOpen()}
           aria-controls="live-status"
           aria-label={`Status: ${liveLabel()}${health().ok === false ? ", sources degraded" : ""}`}
@@ -2364,7 +2364,7 @@ export function App() {
             setLayersOpen(false);
           }}
         >
-          {liveLabel()}
+          {liveLabel().charAt(0) + liveLabel().slice(1).toLowerCase()}
           {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span>
         </button>
         <label class={`search ${searchFocused() ? "focused" : ""}`}>
@@ -3201,7 +3201,7 @@ export function App() {
           </Show>
           <span class="big">{focus() ? "Selected story" : "What’s happening now"}</span>
           <Show when={globe().match.active && globe().match.matched === 0}>
-            <div class="no-matches glass mono">No stories match this filter · globe dimmed</div>
+            <div class="no-matches glass">No stories match this filter · globe dimmed</div>
           </Show>
           <Show when={partOfStory()}>
             {(part) => (
@@ -3629,7 +3629,7 @@ export function App() {
           </div>
         </Show>
         <Show when={globe().tileFailed}>
-          <span class="tile-failed-chip mono">BASEMAP OFFLINE · live layers only</span>
+          <span class="tile-failed-chip">Basemap offline · live layers only</span>
         </Show>
         <span class="attrib mono">
           © OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · GDELT
@@ -3865,7 +3865,7 @@ export function App() {
                                           ? "→"
                                           : "·"}{" "}
                                       {link.unverified ? "unverified · " : ""}
-                                      {link.place.toUpperCase()}
+                                      {link.place}
                                     </span>
                                     <span class="sbar">
                                       {link.strength.toFixed(2)}

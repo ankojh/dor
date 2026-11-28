@@ -3509,18 +3509,16 @@ export function App() {
         </Show>
         <Show when={globe().storyCount === 0}>
           <div class="stage-empty glass">
-            <span class="cap">
-              {connection() === "online" ? "Waiting for live data" : connectionStatus().title}
-            </span>
-            <h3>Articles first. Stories next.</h3>
+            <h3>
+              {connection() === "online"
+                ? "Placing stories on the globe…"
+                : connectionStatus().title}
+            </h3>
             <p>
               {connection() === "online"
-                ? "The wire is live now. The globe fills when the classifier publishes its first located stories."
-                : "The globe fills when the gateway connects and the classifier publishes its first located stories."}
+                ? "Located stories appear here as they become available."
+                : "Located stories appear here when the connection returns."}
             </p>
-            <span class="mono">
-              {wireRows().length} wire rows · {storyCount()} stories
-            </span>
           </div>
         </Show>
         <div class="br">

@@ -269,7 +269,9 @@ export class LiveGlobe {
     // them defaultPrevented before the window-level handler sees them.
     this.map.keyboard.disable();
     this.labels = new StoryLabels(this.map);
-    this.map.on("load", () => this.onLoad());
+    // The map `load` event waits for every visible tile. A stalled tile source
+    // must not prevent the bundled world or live story data from initializing.
+    this.map.once("styledata", () => this.onLoad());
     this.map.on("error", (event) => {
       const message = (event as { error?: Error }).error?.message ?? "";
       if (message && !message.includes("Failed to fetch")) console.warn(`map: ${message}`);
@@ -299,6 +301,7 @@ export class LiveGlobe {
       (candidate) => candidate.type === "symbol",
     )?.id;
     this.addWorldFallback(firstSymbol);
+    this.addGraticule(firstSymbol);
     this.addCountryLayer(firstSymbol);
     this.addAreaLayer(firstSymbol);
     this.map.addLayer(this.layer, firstSymbol);
@@ -341,7 +344,7 @@ export class LiveGlobe {
         source: WORLD_SOURCE,
         maxzoom: 5.5,
         paint: {
-          "fill-color": "#0b1c33",
+          "fill-color": "#142d42",
           "fill-opacity": 0.9,
         },
       },
@@ -354,9 +357,44 @@ export class LiveGlobe {
         source: WORLD_SOURCE,
         maxzoom: 5.5,
         paint: {
-          "line-color": "rgba(126,214,236,0.32)",
-          "line-width": ["interpolate", ["linear"], ["zoom"], 0, 0.4, 5, 0.7],
+          "line-color": "rgba(126,214,236,0.55)",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 0, 0.7, 5, 1],
         },
+      },
+      beforeId,
+    );
+  }
+
+  /** A subtle coordinate grid remains available without the tile service. */
+  private addGraticule(beforeId: string | undefined): void {
+    const id = "dor-graticule";
+    if (this.map.getSource(id)) return;
+    const lines: number[][][] = [];
+    for (let lat = -60; lat <= 60; lat += 30) {
+      const line: number[][] = [];
+      for (let lng = -180; lng <= 180; lng += 5) line.push([lng, lat]);
+      lines.push(line);
+    }
+    for (let lng = -180; lng < 180; lng += 30) {
+      const line: number[][] = [];
+      for (let lat = -85; lat <= 85; lat += 5) line.push([lng, lat]);
+      lines.push(line);
+    }
+    this.map.addSource(id, {
+      type: "geojson",
+      data: {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "MultiLineString", coordinates: lines },
+      },
+    });
+    this.map.addLayer(
+      {
+        id,
+        type: "line",
+        source: id,
+        maxzoom: 4,
+        paint: { "line-color": "rgba(126,214,236,0.16)", "line-width": 0.5 },
       },
       beforeId,
     );
@@ -689,6 +727,7 @@ export class LiveGlobe {
     const firstSymbol = (style.layers ?? []).find((candidate) => candidate.type === "symbol")?.id;
     try {
       this.addWorldFallback(firstSymbol);
+      this.addGraticule(firstSymbol);
       this.addCountryLayer(firstSymbol);
       this.addAreaLayer(firstSymbol);
       if (!this.map.getLayer(this.layer.id)) this.map.addLayer(this.layer, firstSymbol);

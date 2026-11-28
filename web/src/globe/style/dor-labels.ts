@@ -39,7 +39,7 @@ export function buildLabelsOnlyStyle(config: GlobeConfig): StyleSpecification {
       {
         id: "background",
         type: "background",
-        paint: { "background-color": "#03050b" },
+        paint: { "background-color": "#081522" },
       },
       {
         id: "water",

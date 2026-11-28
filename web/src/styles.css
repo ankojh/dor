@@ -2103,15 +2103,16 @@ body {
 .stage-empty {
   position: absolute;
   left: 20px;
-  bottom: 65px;
-  width: min(360px, calc(100% - 100px));
-  padding: 16px;
+  top: 66px;
+  bottom: auto;
+  width: min(280px, calc(100% - 100px));
+  padding: 10px 12px;
   display: grid;
   gap: 8px;
   pointer-events: none;
 }
 .stage-empty h3 {
-  font-size: 18px;
+  font-size: 14px;
   margin: 0;
 }
 .stage-empty p {
@@ -2548,8 +2549,9 @@ details[open] > summary {
   }
   .stage-empty {
     left: 12px;
-    bottom: 32px;
-    width: calc(100% - 145px);
+    top: 56px;
+    bottom: auto;
+    width: min(240px, calc(100% - 100px));
     padding: 10px;
     gap: 5px;
   }

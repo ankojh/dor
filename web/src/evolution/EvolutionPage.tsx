@@ -4,7 +4,6 @@ import {
   HistoryHTTPError,
   fetchHistoryPage,
   fetchRevisionDetail,
-  type Coverage,
   type HistoryPage,
   type RelationEvent,
   type Relationship,
@@ -22,7 +21,7 @@ import {
   safeInternalPath,
   shortID,
 } from "../activity/model";
-import { localDateTime, localTime, refreshDisplayTimeEnvironment } from "../display-time";
+import { compactTime, localZone, refreshDisplayTimeEnvironment } from "../display-time";
 import { SourceLink } from "../ui/source-link";
 import { categoryColor, categoryLabel } from "../globe/encoding";
 
@@ -140,16 +139,32 @@ function statusLabel(summary: RevisionSummary): string {
   return `Revision ${summary.revision}`;
 }
 
-function coverageText(coverage: Coverage | undefined): string {
-  if (!coverage) return "Capture coverage unavailable";
-  if (!coverage.available) return coverage.reason || "Story history unavailable";
-  const parts = [`${coverage.retention_hours}h retained`];
-  if (coverage.capture_start)
-    parts.push(`capture from ${localDateTime(coverage.capture_start * 1000)}`);
-  if (coverage.baseline) parts.push("baseline retained");
-  if (coverage.partial) parts.push(coverage.partial_reason || "partial");
-  parts.push(`read consistency: ${coverage.read_consistency || "unknown"}`);
-  return parts.join(" · ");
+function placeName(value: string | undefined): string {
+  if (!value) return "";
+  if (value.startsWith("country:")) {
+    try { return new Intl.DisplayNames(undefined, { type: "region" }).of(value.slice(8)) || value; }
+    catch { return value.slice(8); }
+  }
+  return value;
+}
+
+function provenance(value: string): string {
+  return ({ rule: "set by rules", rules: "set by rules", llm: "AI classified",
+    generated: "AI generated", source_snippet: "source excerpt" } as Record<string, string>)[value.toLowerCase()] || humanize(value);
+}
+
+// Summaries expose actual captured differences. Never infer across missing or redacted points.
+function changeChips(current: RevisionSummary, previous?: RevisionSummary): string[] {
+  if (!previous || current.redacted || previous.redacted || current.changes.redacted) return [];
+  const chips: string[] = [];
+  const count = current.source_count - previous.source_count;
+  if (count) chips.push(`${count > 0 ? "+" : "−"}${Math.abs(count)} source${Math.abs(count) === 1 ? "" : "s"}`);
+  if (current.title && previous.title && current.title !== previous.title) chips.push("Headline changed");
+  if (current.revision === previous.revision + 1 && current.changes.brief_changed) chips.push("Brief rewritten");
+  if (current.primary_place && previous.primary_place && current.primary_place !== previous.primary_place)
+    chips.push(`Place changed: ${placeName(current.primary_place)}`);
+  if (current.category !== previous.category) chips.push("Category changed");
+  return chips;
 }
 
 function ArticleRow(props: { article: SnapshotArticle; storyID: string }) {
@@ -163,7 +178,7 @@ function ArticleRow(props: { article: SnapshotArticle; storyID: string }) {
       <div class="evolution-source-head">
         <span class="cap">{props.article.source_name || props.article.source_id || "Source"}</span>
         <span class="activity-muted">
-          published {localTime(Date.parse(props.article.published_at))}
+          published {compactTime(Date.parse(props.article.published_at))}
         </span>
       </div>
       <p class="evolution-source-title">{props.article.title || "Untitled source article"}</p>
@@ -534,7 +549,8 @@ export function EvolutionPage() {
     const available = revisionsList().some((item) => item.revision === revision);
     const key = `${storyID() ?? ""}|${revision ?? ""}`;
     if (!available || revision == null) {
-      lastDetailKey = key;
+      // A deep-linked revision may become available after the timeline loads.
+      lastDetailKey = "";
       setDetail(null);
       setDetailError(null);
       setDetailLoading(false);
@@ -612,12 +628,18 @@ export function EvolutionPage() {
       <main class="activity-shell">
         <section class="activity-intro" aria-labelledby="evolution-title">
           <div>
-            <p class="cap">Recorded knowledge · current policy applied</p>
-            <h1 id="evolution-title">How this story evolved</h1>
+            <p class="cap">Story evolution</p>
+            <h1 id="evolution-title">{latestRevision()?.title || "How this story evolved"}</h1>
+            <Show when={latestRevision()}>{(latest) => (
+              <div class="evolution-facts evolution-header-facts">
+                <span class="pill pill--info" style={`color:${hexColor(latest().category)}`}>{categoryLabel(latest().category)}</span>
+                <span>{latest().source_count} sources</span>
+                <Show when={latest().primary_place}><span>{placeName(latest().primary_place)}</span></Show>
+                <span>{activeDetail()?.snapshot.first_seen ? "First seen" : "First captured"} {compactTime(Date.parse(activeDetail()?.snapshot.first_seen || revisionsList()[0]?.recorded_at || ""))} → updated {compactTime(Date.parse(latest().recorded_at))} · {localZone(Date.parse(latest().recorded_at))}</span>
+              </div>
+            )}</Show>
             <p class="activity-lede">
-              Inspect what Dor had recorded at each retained point, what changed next, and which
-              evidence was available then. Source publication and Dor observation are separate
-              clocks.
+              Each point shows what Dor knew at that moment.
             </p>
           </div>
           <Show when={isHistorical()}>
@@ -646,23 +668,17 @@ export function EvolutionPage() {
         </Show>
 
         <Show when={storyID()}>
-          <div class="activity-statusbar">
-            <span class={`pill pill--${historyError() ? "warn" : historyLoading() ? "muted" : "info"}`}>
-              {historyLoading()
-                ? "Reading retained history"
-                : historyError() && items().length === 0
-                  ? "Story history unavailable"
-                  : isHistorical()
-                    ? "Historical revision frozen"
-                    : "Latest recorded state · capture may lag"}
-            </span>
-            <span class="activity-muted">{coverageText(page()?.coverage)}</span>
-            <span class="sr-only" aria-live="polite">
-              {isHistorical()
-                ? "Historical revision selected"
-                : "Latest recorded state; capture may lag"}
-            </span>
-          </div>
+          <details class="evolution-recording">
+            <summary>How history is recorded</summary>
+            <p>History is kept for {page()?.coverage.retention_hours ?? "—"} hours.
+              Capture began {compactTime((page()?.coverage.capture_start ?? 0) * 1000)} · {localZone((page()?.coverage.capture_start ?? 0) * 1000)}.
+              {page()?.coverage.baseline ? " The first captured state is retained." : " The first captured state may no longer be available."}
+              Earlier states are never recreated from today's story or publication dates.</p>
+            <p>Recent updates can take time to appear. When loading more history, Dor checks again for up to {page()?.late_recheck_limit ?? 10} updates from the previous {(page()?.overlap_ms ?? 5000) / 1000} seconds.
+              Updates recorded later can still be missed, so this list may be incomplete.</p>
+            <Show when={page()?.coverage.partial}><p>{page()?.coverage.partial_reason || "Some history is unavailable."}</p></Show>
+            <Show when={historyTruncated()}><p>Only the first {MAX_HISTORY_PAGES} pages are loaded. Reload or use a revision link to see other retained points.</p></Show>
+          </details>
 
           <Show when={historyError()}>
             {(message) => (
@@ -678,19 +694,6 @@ export function EvolutionPage() {
             <div class="activity-notice warn">
               History refresh failed; showing the last successful retained timeline.
             </div>
-          </Show>
-          <Show when={page()?.coverage?.read_consistency === "bounded"}>
-            <p class="activity-note">
-              Pagination is bounded best effort: {page()?.coverage?.read_consistency_reason}.
-              Repeated ids are deduplicated; a late commit outside the recheck window is not claimed
-              as complete history.
-            </p>
-          </Show>
-          <Show when={historyTruncated()}>
-            <p class="activity-note">
-              The timeline reached the bounded page-load limit. Use revision links or reload to
-              inspect later retained points; this view does not claim a complete list.
-            </p>
           </Show>
           <Show when={newerAvailable()}>
             <div class="activity-notice">
@@ -714,17 +717,21 @@ export function EvolutionPage() {
               <div class="evolution-points">
                 <button
                   type="button"
-                  class={`evolution-point ${!isHistorical() ? "selected" : ""}`}
-                  aria-pressed={!isHistorical()}
+                  class={`evolution-point ${(!isHistorical() || requestedRevision() === latestRevision()?.revision) ? "selected" : ""}`}
+                  aria-pressed={!isHistorical() || requestedRevision() === latestRevision()?.revision}
                   onClick={selectCurrent}
                 >
                   <b>Current</b>
-                  <span>Latest recorded state · capture may lag</span>
+                  <span>{compactTime(Date.parse(latestRevision()?.recorded_at || ""))}</span>
+                  <div class="evolution-change-chips"><For each={latestRevision() ? changeChips(latestRevision()!, revisionsList().at(-2)) : []}>{(chip) => <span class="pill pill--muted">{chip}</span>}</For></div>
                 </button>
-                <For each={items()}>
+                <For each={[...items()].reverse()}>
                   {(item) => {
                     if (item.kind === "revision" && item.revision) {
                       const revision = item.revision;
+                      if (revision.revision === latestRevision()?.revision) return null;
+                      const previous = revisionsList().filter((point) => point.revision < revision.revision).at(-1);
+                      const chips = changeChips(revision, previous);
                       return (
                         <button
                           type="button"
@@ -734,13 +741,10 @@ export function EvolutionPage() {
                           aria-pressed={requestedRevision() === revision.revision}
                           onClick={() => selectRevision(revision.revision)}
                         >
-                          <b>
-                            {revision.redacted
-                              ? "Title withheld"
-                              : revision.title || statusLabel(revision)}
-                          </b>
+                          <Show when={chips.includes("Headline changed")}><b>{revision.title}</b></Show>
+                          <div class="evolution-change-chips"><For each={chips}>{(chip) => <span class="pill pill--muted">{chip}</span>}</For></div>
                           <span>
-                            {statusLabel(revision)} · {localTime(Date.parse(revision.recorded_at))}
+                            {statusLabel(revision)} · {compactTime(Date.parse(revision.recorded_at))}
                           </span>
                           <Show when={revision.redacted}>
                             <em>
@@ -760,7 +764,7 @@ export function EvolutionPage() {
                             {event.story_b_title || shortID(event.story_b)}
                           </span>
                           <span class="activity-muted">
-                            {localTime(Date.parse(event.recorded_at))}
+                            {compactTime(Date.parse(event.recorded_at))}
                           </span>
                           <Show when={event.redacted}>
                             <em>Endpoint label withheld under current policy</em>
@@ -837,24 +841,13 @@ export function EvolutionPage() {
                 <Show when={activeDetail()}>
                   {(data) => (
                     <div class="evolution-state">
-                      <div class={`evolution-banner ${isHistorical() ? "historical" : ""}`}>
-                        <b>
-                          {isHistorical()
-                            ? `Recorded state at ${localDateTime(Date.parse(data().revision.recorded_at))}`
-                            : "Latest recorded state"}
-                        </b>
-                        <p>
-                          {isHistorical()
-                            ? "This content is frozen at the selected revision. No live story panel or brief generator is used."
-                            : "This is the latest recorded revision. Capture can lag the live world; this is not a world reconstruction."}
-                        </p>
-                        <Show when={data().revision.observed_at}>
-                          <p class="activity-muted">
-                            Semantic observation:{" "}
-                            {localDateTime(Date.parse(data().revision.observed_at ?? ""))}
-                          </p>
-                        </Show>
+                      <div class="evolution-selection-label">
+                        <span class="pill pill--info">{isHistorical() ? `Revision ${data().revision.revision}` : "Current"}</span>
+                        <span class="activity-muted">{compactTime(Date.parse(data().revision.recorded_at))}</span>
                       </div>
+                      <Show when={data().partial || data().coverage.partial}>
+                        <p class="activity-notice warn">{data().partial_reason || data().coverage.partial_reason || "This revision is partial."}</p>
+                      </Show>
 
                       <Show when={data().redacted}>
                         <div class="activity-notice warn">
@@ -873,10 +866,91 @@ export function EvolutionPage() {
                         </p>
                       </Show>
 
+                      <section class="evolution-section">
+                        <h3>What changed</h3>
+                        <Show
+                          when={previousSummary()}
+                          fallback={
+                            <p class="activity-note">
+                              First captured state. No earlier retained revision exists for
+                              comparison; earlier publication dates do not prove what Dor knew.
+                            </p>
+                          }
+                        >
+                          {(previous) => {
+                            const changes = data().revision.revision === previous().revision + 1 &&
+                              !data().redacted && !previous().redacted && !data().revision.changes.redacted
+                              ? data().revision.changes : {};
+                            return (
+                              <>
+                                <p class="activity-muted">
+                                  Compared with revision {previous().revision} recorded{" "}
+                                  {compactTime(Date.parse(previous().recorded_at))}.
+                                </p>
+                                <ul class="evolution-changes">
+                                  <Show when={changes.title_changed}>
+                                    <li>Story title changed.</li>
+                                  </Show>
+                                  <Show when={changes.brief_changed}>
+                                    <li>Story brief changed.</li>
+                                  </Show>
+                                  <Show when={changes.category_changed}>
+                                    <li>Category changed.</li>
+                                  </Show>
+                                  <Show when={changes.place_changed}>
+                                    <li>Place or place weighting changed.</li>
+                                  </Show>
+                                  <Show when={changes.source_count_changed}>
+                                    <li>Captured source count changed.</li>
+                                  </Show>
+                                  <Show when={changes.membership_changed}>
+                                    <li>Source membership changed.</li>
+                                  </Show>
+                                  <For each={changes.sources_added ?? []}>
+                                    {(article) => (
+                                      <li class="evolution-added">+ Source joined: {article.title || shortID(article.id)}</li>
+                                    )}
+                                  </For>
+                                  <For each={changes.sources_removed ?? []}>
+                                    {(article) => (
+                                      <li class="evolution-removed">
+                                        − Source no longer in this revision:{" "}
+                                        {article.title || shortID(article.id)}
+                                      </li>
+                                    )}
+                                  </For>
+                                  <For each={relationChanges()}>
+                                    {(event) => (
+                                      <li>
+                                        {actionLabel(event.action)} ·{" "}
+                                        {event.story_a_title || shortID(event.story_a)} →{" "}
+                                        {event.story_b_title || shortID(event.story_b)}
+                                        {event.unverified ? " · UNVERIFIED" : ""}
+                                      </li>
+                                    )}
+                                  </For>
+                                </ul>
+                                <Show when={data().revision.changes.redacted}>
+                                  <p class="activity-note">
+                                    Some change details are withheld because captured sources are
+                                    currently suppressed.
+                                  </p>
+                                </Show>
+                                <Show when={data().revision.changes.truncated}>
+                                  <p class="activity-note">
+                                    Some source differences could not be included in this comparison.
+                                  </p>
+                                </Show>
+                              </>
+                            );
+                          }}
+                        </Show>
+                      </section>
+
                       <div class="evolution-headline">
                         <span class="cap">
                           {data().snapshot.category_backend
-                            ? `Category · ${data().snapshot.category_backend}`
+                            ? `Category · ${provenance(data().snapshot.category_backend!)}`
                             : "Category"}
                         </span>
                         <h2>
@@ -890,8 +964,8 @@ export function EvolutionPage() {
                               : categoryLabel(data().snapshot.category)}
                           </span>
                           <span>{data().snapshot.source_count} captured sources</span>
-                          <Show when={data().snapshot.primary_loc}>
-                            <span>{data().snapshot.primary_loc}</span>
+                          <Show when={placeName(data().snapshot.primary_loc)}>
+                            <span>{placeName(data().snapshot.primary_loc)}</span>
                           </Show>
                           <Show
                             when={data().snapshot.place_degraded || data().snapshot.place_fallback}
@@ -937,85 +1011,6 @@ export function EvolutionPage() {
                         </Show>
                       </section>
 
-                      <section class="evolution-section">
-                        <h3>What changed</h3>
-                        <Show
-                          when={previousSummary()}
-                          fallback={
-                            <p class="activity-note">
-                              First captured state. No earlier retained revision exists for
-                              comparison; earlier publication dates do not prove what Dor knew.
-                            </p>
-                          }
-                        >
-                          {(previous) => {
-                            const changes = data().revision.changes;
-                            return (
-                              <>
-                                <p class="activity-muted">
-                                  Compared with revision {previous().revision} recorded{" "}
-                                  {localDateTime(Date.parse(previous().recorded_at))}.
-                                </p>
-                                <ul class="evolution-changes">
-                                  <Show when={changes.title_changed}>
-                                    <li>Story title changed.</li>
-                                  </Show>
-                                  <Show when={changes.brief_changed}>
-                                    <li>Story brief changed.</li>
-                                  </Show>
-                                  <Show when={changes.category_changed}>
-                                    <li>Category changed.</li>
-                                  </Show>
-                                  <Show when={changes.place_changed}>
-                                    <li>Place or place weighting changed.</li>
-                                  </Show>
-                                  <Show when={changes.source_count_changed}>
-                                    <li>Captured source count changed.</li>
-                                  </Show>
-                                  <Show when={changes.membership_changed}>
-                                    <li>Source membership changed.</li>
-                                  </Show>
-                                  <For each={changes.sources_added ?? []}>
-                                    {(article) => (
-                                      <li>Source joined: {article.title || shortID(article.id)}</li>
-                                    )}
-                                  </For>
-                                  <For each={changes.sources_removed ?? []}>
-                                    {(article) => (
-                                      <li>
-                                        Source no longer in this revision:{" "}
-                                        {article.title || shortID(article.id)}
-                                      </li>
-                                    )}
-                                  </For>
-                                  <For each={relationChanges()}>
-                                    {(event) => (
-                                      <li>
-                                        {actionLabel(event.action)} ·{" "}
-                                        {event.story_a_title || shortID(event.story_a)} →{" "}
-                                        {event.story_b_title || shortID(event.story_b)}
-                                        {event.unverified ? " · UNVERIFIED" : ""}
-                                      </li>
-                                    )}
-                                  </For>
-                                </ul>
-                                <Show when={changes.redacted}>
-                                  <p class="activity-note">
-                                    Some change details are withheld because captured sources are
-                                    currently suppressed.
-                                  </p>
-                                </Show>
-                                <Show when={changes.truncated}>
-                                  <p class="activity-note">
-                                    This comparison reached its bounded source-difference limit.
-                                  </p>
-                                </Show>
-                              </>
-                            );
-                          }}
-                        </Show>
-                      </section>
-
                       <div class="evolution-grid">
                         <section class="evolution-section">
                           <h3>Evidence at this point</h3>
@@ -1042,9 +1037,9 @@ export function EvolutionPage() {
                           </Show>
                           <p class="activity-note">
                             Published times are source metadata. Story first seen{" "}
-                            {localDateTime(Date.parse(data().snapshot.first_seen))}; story updated{" "}
-                            {localDateTime(Date.parse(data().snapshot.updated_at))}; revision
-                            recorded {localDateTime(Date.parse(data().revision.recorded_at))}.
+                            {compactTime(Date.parse(data().snapshot.first_seen))}; story updated{" "}
+                            {compactTime(Date.parse(data().snapshot.updated_at))}; revision
+                            recorded {compactTime(Date.parse(data().revision.recorded_at))}.
                           </p>
                         </section>
 
@@ -1101,8 +1096,7 @@ export function EvolutionPage() {
                             }
                           >
                             <p class="activity-note">
-                              Relationship state reached the bounded query or timeline limit; this
-                              is not a complete relationship list.
+                              Some relationships may be missing because this view reached its history limit.
                             </p>
                           </Show>
                         </section>
@@ -1115,7 +1109,7 @@ export function EvolutionPage() {
                             <For each={data().snapshot.locations ?? []}>
                               {(place: SnapshotLocation) => (
                                 <span class="evolution-place">
-                                  <b>{place.name || place.place_id}</b>
+                                  <b>{placeName(place.name || place.place_id)}</b>
                                   <span>{roleLabel(place.role)}</span>
                                   <span>{precisionLabel(place.precision)}</span>
                                   <Show when={place.weight !== 1}>
@@ -1127,25 +1121,6 @@ export function EvolutionPage() {
                           </div>
                         </section>
                       </Show>
-
-                      <section class="evolution-section">
-                        <h3>Coverage &amp; limits</h3>
-                        <p class="activity-note">{coverageText(data().coverage)}</p>
-                        <Show when={data().coverage.partial}>
-                          <p class="activity-note">
-                            {data().coverage.partial_reason || "This retained state is partial."}
-                          </p>
-                        </Show>
-                        <Show when={data().partial}>
-                          <p class="activity-note">
-                            {data().partial_reason || "This revision is partial."}
-                          </p>
-                        </Show>
-                        <p class="activity-note">
-                          Retained history is a bounded read model. Earlier states are never
-                          reconstructed from today’s story or brief; missing points stay missing.
-                        </p>
-                      </section>
 
                       <div class="evolution-navigation">
                         <button
@@ -1229,9 +1204,7 @@ export function EvolutionPage() {
         </Show>
       </main>
       <footer class="activity-footer">
-        Story evolution is a read-only view of retained Dor knowledge. It never regenerates briefs,
-        re-evaluates relationships or reconstructs the globe at a past time. Suppression, truncation
-        and bounded read consistency are shown explicitly.
+        Story evolution shows Dor’s recorded knowledge. Source publication times may be earlier than when Dor first saw a story.
       </footer>
     </div>
   );

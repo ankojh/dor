@@ -3995,3 +3995,22 @@ details[open] > summary {
     grid-template-rows: 148px minmax(170px, 31dvh) minmax(0, 1fr);
   }
 }
+
+/* Story-first retained evolution timeline. */
+.evolution-header-facts { margin-block: var(--sp-3); }
+.evolution-recording { margin-bottom: var(--sp-4); color: var(--text-2); font-size: var(--fs-sm); }
+.evolution-recording summary { cursor: pointer; padding-block: var(--sp-2); }
+.evolution-recording p { max-width: 80ch; margin-block: var(--sp-2); line-height: 1.6; }
+.evolution-points { padding-left: var(--sp-4); }
+.evolution-point { position: relative; border-left: 1px solid var(--line-strong); padding-left: var(--sp-5); }
+.evolution-point::before { content: ""; position: absolute; left: -4px; top: 20px; width: 7px; height: 7px; border-radius: var(--r-pill); background: var(--text-3); }
+.evolution-point.selected::before { background: var(--accent); }
+.evolution-point.selected { box-shadow: none; }
+.evolution-change-chips { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.evolution-change-chips:empty { display: none; }
+.evolution-point .pill { font-size: var(--fs-xs); color: var(--text-2); }
+.evolution-selection-label { display: flex; align-items: center; gap: var(--sp-3); }
+.evolution-added { color: var(--ok); }
+.evolution-removed { color: var(--text-3); text-decoration: line-through; }
+
+.evolution-grid { align-items: start; }

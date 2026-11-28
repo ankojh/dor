@@ -3,6 +3,8 @@ type DisplayFormatters = {
   key: string;
   timeZone: string;
   clock: Intl.DateTimeFormat;
+  compactClock: Intl.DateTimeFormat;
+  compactDate: Intl.DateTimeFormat;
   date: Intl.DateTimeFormat;
   dateWithYear: Intl.DateTimeFormat;
   day: Intl.DateTimeFormat;
@@ -24,6 +26,8 @@ export function refreshDisplayTimeEnvironment(): boolean {
   cached = {
     key,
     timeZone,
+    compactClock: format({ hour: "numeric", minute: "2-digit" }),
+    compactDate: format({ day: "numeric", month: "short" }),
     clock: format({ hour: "2-digit", minute: "2-digit", second: "2-digit" }),
     date: format({ month: "short", day: "numeric" }),
     dateWithYear: format({ year: "numeric", month: "short", day: "numeric" }),
@@ -79,4 +83,16 @@ export function localZone(ms: number): string {
   if (!validTime(ms)) return "Local";
   const f = formatters();
   return f.zone.formatToParts(ms).find((part) => part.type === "timeZoneName")?.value ?? f.timeZone;
+}
+
+/** Minute precision for history rows; zone belongs in the surrounding header. */
+export function compactTime(ms: number, referenceMs = Date.now()): string {
+  if (!validTime(ms)) return "—";
+  const f = formatters();
+  const clock = f.compactClock.format(ms);
+  if (validTime(referenceMs) && f.day.format(ms) === f.day.format(referenceMs)) return clock;
+  const parts = f.compactDate.formatToParts(ms);
+  const day = parts.find((part) => part.type === "day")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  return `${day} ${month}, ${clock}`;
 }

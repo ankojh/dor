@@ -26,22 +26,22 @@ export function connectionStatusCopy(state: ConnectionState): ConnectionStatusCo
     case "online":
       return {
         title: "Listening",
-        body: "Waiting for the first article. The wire fills as sources publish.",
+        body: "Waiting for the first article. Articles appear as sources publish.",
       };
     case "connecting":
       return {
-        title: `Gateway ${label}`,
-        body: "Connecting to the gateway. The wire fills when the first article arrives.",
+        title: `Connection to Dor ${label}`,
+        body: "Connecting to Dor. Articles appear as sources publish.",
       };
     case "reconnecting":
       return {
-        title: `Gateway ${label}`,
-        body: "The data worker is reconnecting. Existing rows stay in place.",
+        title: `Connection to Dor ${label}`,
+        body: "The connection to Dor is reconnecting. Existing articles stay in place.",
       };
     default:
       return {
-        title: `Gateway ${label}`,
-        body: "The data worker is offline. Existing rows stay in place.",
+        title: `Connection to Dor ${label}`,
+        body: "The connection to Dor is offline. Existing articles stay in place.",
       };
   }
 }

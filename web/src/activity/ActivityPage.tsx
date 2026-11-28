@@ -1,3 +1,4 @@
+import { StatePanel } from "../ui/state-panel";
 import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
@@ -37,9 +38,15 @@ import {
   type StageGroup,
   type ReportRow,
 } from "./model";
-import { localDateTime, localTime, refreshDisplayTimeEnvironment } from "../display-time";
+import { compactTime, localTime, refreshDisplayTimeEnvironment } from "../display-time";
 import { SourceLink, safeArticleURL } from "../ui/source-link";
 import { displaySourceName } from "../live/source-names";
+
+function plainReason(reason?: string): string {
+  if (!reason) return "Not recorded";
+  if (reason === "location_fallback") return "Used a fallback location";
+  return reason.replace(/_/g, " ").replace(/^./, (letter) => letter.toUpperCase());
+}
 
 const POLL_MS = 2_000;
 const HIDDEN_POLL_MS = 15_000;
@@ -103,8 +110,8 @@ function CoverageBox(props: { coverage: ActivityCoverage; serverTime: number }) 
             <dt>Capture start</dt>
             <dd>
               {props.coverage.capture_start
-                ? localDateTime(props.coverage.capture_start * 1000)
-                : "No retained observations"}
+                ? compactTime(props.coverage.capture_start * 1000)
+                : "No saved events"}
             </dd>
             <dt>This process</dt>
             <dd>
@@ -158,7 +165,7 @@ function StageButton(props: { group: StageGroup; selected: boolean; onSelect: ()
         <StatusPill view={compactView()} />
       </span>
       <span class="activity-stage-meta">
-        {props.group.attempts > 1 ? `${props.group.attempts} attempts` : "Recorded stage"}
+        {props.group.attempts > 1 ? `${props.group.attempts} attempts` : ""}
       </span>
       <span class="activity-stage-duration">
         {props.group.latest.duration_ms !== undefined ? `${props.group.latest.duration_ms} ms` : "—"}
@@ -189,7 +196,7 @@ function EventDetail(props: {
         <dd>{eventModelLabel(props.event)}</dd>
         <Show when={props.event.reason_code}>
           <dt>Reason</dt>
-          <dd class="mono">{props.event.reason_code}</dd>
+          <dd>{plainReason(props.event.reason_code)}</dd>
         </Show>
         <Show when={props.event.attempt || props.event.delivery}>
           <dt>Delivery / attempt</dt>
@@ -215,6 +222,8 @@ function EventDetail(props: {
         <div class="activity-id-grid">
           <For
             each={[
+              ["Stage", props.event.stage],
+              ["Reason", props.event.reason_code],
               ["Event", props.event.id],
               ["Message", props.event.input_message_id],
               ["Raw article", props.event.raw_article_id],
@@ -368,6 +377,7 @@ export function ActivityPage() {
     if (connection() === "loading") return "Connecting";
     if (connection() === "unavailable") return "Activity unavailable";
     if (connection() === "reconnecting") return "Reconnecting · keeping the last useful data";
+    if (coverage()?.partial) return "Live · partial capture";
     if (paused()) return "Paused";
     if (listRows().length === 0) return "Live · no recent reports";
     return "Live";
@@ -375,10 +385,10 @@ export function ActivityPage() {
 
   const freshnessText = createMemo(() => {
     const at = lastSuccessAt();
-    if (!at) return "No successful server observation yet";
+    if (!at) return "No successful server update yet";
     const age = Math.max(0, Math.round((nowMs() - at) / 1000));
     const when = localTime(at, nowMs());
-    return `Last server observation ${when} · ${age}s ago`;
+    return `Last server update ${when} · ${age}s ago`;
   });
 
   const listCapReached = createMemo(() => listEvents().length >= MAX_LIST_EVENTS);
@@ -638,7 +648,7 @@ export function ActivityPage() {
     }
     if (overflowed) {
       setNotice(
-        "The paused buffer reached its bound. Oldest unseen observations may have been dropped; use the filters or a direct report link to inspect retained work.",
+        "The paused buffer reached its bound. Oldest unseen events may have been dropped; use the filters or a direct report link to inspect retained work.",
       );
     }
     setPendingOverflow(false);
@@ -819,6 +829,8 @@ export function ActivityPage() {
     <div class="activity-page">
       <AppHeader
         active="processing"
+        status={connection() === "live" ? (coverage()?.partial ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}
+        statusLabel={connectionText()}
         globeHref={globeHref()}
         processingHref={currentHref()}
         evolutionHref={evolutionHref(selectedStoryID() || selectedStory())}
@@ -831,7 +843,7 @@ export function ActivityPage() {
             <p class="activity-lede">What Dor did with each report, as it happened.</p>
           </div>
           <div class="activity-controls">
-            <span aria-live="polite" class={`pill pill--${connection() === "live" ? (paused() ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}`}>{connectionText()}</span>
+            <Show when={listRows().length > 0}><span aria-live="polite" class={`pill pill--${connection() === "live" ? (paused() || coverage()?.partial ? "warn" : "ok") : connection() === "unavailable" ? "danger" : "warn"}`}>{connectionText()}</span></Show>
             <button type="button" class="chip" onClick={togglePause}>
               {paused() ? "Resume list" : "Pause list"}
             </button>
@@ -851,13 +863,12 @@ export function ActivityPage() {
           </Show>
         </details>
 
-        <Show when={notice()}>
+        <Show when={listRows().length > 0 ? notice() : null}>
           {(message) => (
             <div class="activity-notice" role="status">
-              <span>{message()}</span>
-              <button type="button" class="text-btn" onClick={() => setNotice(null)}>
-                Dismiss
-              </button>
+              <Show when={connection() !== "live"} fallback={<><span>{message()}</span><button type="button" class="text-btn" onClick={() => setNotice(null)}>Dismiss</button></>}>
+                <StatePanel kind="error" title="Refresh interrupted" message="Dor couldn’t refresh this right now; the last reports remain visible." detail={message()} action="Retry" onAction={() => void runPoll(false)} />
+              </Show>
             </div>
           )}
         </Show>
@@ -867,21 +878,27 @@ export function ActivityPage() {
         <Show when={paused()}>
           <div class="activity-paused-note">
             List held while paused. Backend processing continues; up to {MAX_PENDING_EVENTS} new
-            observations are buffered without moving this list.
+            recorded events are buffered without moving this list.
             <Show when={pendingCapReached()}>
               {" "}
-              The buffer is full; older unseen observations may have been dropped.
+              The buffer is full; older unseen events may have been dropped.
             </Show>
           </div>
         </Show>
         <Show when={listCapReached()}>
           <p class="activity-note">
-            Showing the most recent {MAX_LIST_EVENTS} observations. Older buffered observations were
+            Showing the most recent {MAX_LIST_EVENTS} recorded events. Older buffered events were
             dropped; use a report link or filters to inspect retained work.
           </p>
         </Show>
 
-        <div class="activity-layout">
+        <Show when={listRows().length > 0 || (connection() === "live" && page()?.available)} fallback={
+          <StatePanel kind={connection() === "loading" ? "loading" : "offline"}
+            title={connection() === "loading" ? "Connecting to Dor" : "Processing unavailable"}
+            message={connection() === "loading" ? "Dor is loading recorded reports." : "Dor couldn’t load this right now."}
+            detail={notice() || page()?.reason} action="Retry" onAction={() => void runPoll(true)} />
+        }>
+        <div class="activity-layout" id="report-list">
           <aside class="activity-panel activity-list" aria-label="Recent processing activity"
             onPointerEnter={() => setPointerInList(true)}
             onPointerLeave={() => setPointerInList(false)}
@@ -955,28 +972,7 @@ export function ActivityPage() {
               <Show
                 when={listRows().length > 0}
                 fallback={
-                  <div class="activity-empty">
-                    <Show
-                      when={page()?.available}
-                      fallback={
-                        <p>
-                          {page()?.reason ||
-                            "Processing activity is unavailable. Try again shortly."}
-                        </p>
-                      }
-                    >
-                      <p>
-                        No captured reports match the current window and filters. Quiet periods stay
-                        quiet; capture does not invent work.
-                      </p>
-                      <Show when={page()?.coverage?.capture_start}>
-                        <p class="activity-muted">
-                          Retained activity begins{" "}
-                          {localDateTime((page()!.coverage.capture_start ?? 0) * 1000)}.
-                        </p>
-                      </Show>
-                    </Show>
-                  </div>
+                  <StatePanel kind="empty" title="No matching reports" message="No saved reports match the current time window and filters." detail={coverage()?.capture_start ? `Capture began ${compactTime(coverage()!.capture_start! * 1000)}. Quiet periods stay quiet; capture does not invent work.` : "Only recorded work appears here; capture does not invent work."} />
                 }
               >
                 <For each={rowBatches()}>
@@ -997,21 +993,11 @@ export function ActivityPage() {
             class="activity-panel activity-investigation"
             aria-label="Selected report stages"
           >
+            <a class="chip activity-back-list" href="#report-list">↑ Back to list</a>
             <Show
               when={selectedArticle() || selectedStory()}
               fallback={
-                <div class="activity-empty selection">
-                  <p class="cap">No report selected</p>
-                  <h2>Choose a report</h2>
-                  <p>
-                    Select a row from Recent activity, or use “How Dor processed this” on a story in
-                    the globe. Only captured observations appear here.
-                  </p>
-                  <p class="activity-muted">
-                    A source article, a grouped story and a processing attempt are different things;
-                    this page shows observed attempts for one report.
-                  </p>
-                </div>
+                <StatePanel kind="empty" title="Choose a report" message="Select a report from Recent activity to inspect its recorded processing." detail="A source article, a grouped story and a processing attempt are different records; this page shows captured attempts for one report." />
               }
             >
               <Show
@@ -1026,7 +1012,7 @@ export function ActivityPage() {
                         <p class="cap">Selected story</p>
                         <h2>Story {shortID(selectedStory() ?? "")}</h2>
                         <p class="activity-muted">
-                          Story-level observations. Choose a source report to inspect its processing
+                          Story-level recorded events. Choose a source report to inspect its processing
                           sequence.
                         </p>
                       </div>
@@ -1040,15 +1026,13 @@ export function ActivityPage() {
                       </div>
                     </div>
                     <Show when={storyLoading()}>
-                      <p class="activity-empty">Loading story observations…</p>
+                      <StatePanel kind="loading" title="Loading story" message="Dor is loading its recorded work." />
                     </Show>
-                    <Show when={storyError()}>
-                      {(message) => <p class="activity-notice warn">{message()}</p>}
+                    <Show when={connection() === "live" ? storyError() : null}>
+                      {(message) => <StatePanel kind="error" title="Report details unavailable" message="Dor couldn’t load this right now." detail={message()} action="Retry" onAction={() => { void loadArticle(selectedArticle()); void loadStory(selectedStory()); }} />}
                     </Show>
                     <Show when={!storyLoading() && storyData() && !storyData()!.available}>
-                      <p class="activity-notice warn">
-                        {storyData()?.reason || "Story activity is unavailable."}
-                      </p>
+                      <StatePanel kind="offline" title="Story details unavailable" message="Dor couldn’t load this right now." detail={storyData()?.reason} action="Retry" onAction={() => void loadStory(selectedStory())} />
                     </Show>
                     <Show
                       when={
@@ -1061,7 +1045,7 @@ export function ActivityPage() {
                       <div class="activity-empty">
                         <p class="cap">No captured story work</p>
                         <p>
-                          No processing observations were retained for this story. It may predate
+                          No processing events were saved for this story. It may predate
                           capture, fall outside the retained window, or have no recorded story-level
                           work. This is not evidence that processing failed.
                         </p>
@@ -1088,7 +1072,7 @@ export function ActivityPage() {
                     </Show>
                     <Show when={storyData()?.truncated}>
                       <p class="activity-note">
-                        Story activity reached the response limit. Only the returned observations
+                        Story activity reached the response limit. Only the returned recorded events
                         are shown.
                       </p>
                     </Show>
@@ -1141,20 +1125,18 @@ export function ActivityPage() {
                     />
                   </p>
                   <Show when={articleLoading()}>
-                    <p class="activity-empty">Loading captured stages…</p>
+                    <StatePanel kind="loading" title="Loading report" message="Dor is loading its recorded stages." />
                   </Show>
-                  <Show when={articleError()}>
-                    {(message) => <p class="activity-notice warn">{message()}</p>}
+                  <Show when={connection() === "live" ? articleError() : null}>
+                    {(message) => <StatePanel kind="error" title="Report details unavailable" message="Dor couldn’t load this right now." detail={message()} action="Retry" onAction={() => { void loadArticle(selectedArticle()); void loadStory(selectedStory()); }} />}
                   </Show>
                   <Show when={articleData() && !articleData()!.available}>
-                    <p class="activity-notice warn">
-                      {articleData()?.reason || "Processing activity is unavailable."}
-                    </p>
+                    <StatePanel kind="offline" title="Report details unavailable" message="Dor couldn’t load this right now." detail={articleData()?.reason} action="Retry" onAction={() => void loadArticle(selectedArticle())} />
                   </Show>
                   <Show when={articleData()?.truncated}>
                     <p class="activity-note">
                       This report has more retained events than the detail limit. The returned
-                      observations are bounded; older attempts may be omitted.
+                      events are limited; older attempts may be omitted.
                     </p>
                   </Show>
 
@@ -1172,7 +1154,7 @@ export function ActivityPage() {
                           <Show when={coverage()?.capture_start}>
                             <p class="activity-muted">
                               Retained activity begins{" "}
-                              {localDateTime((coverage()!.capture_start ?? 0) * 1000)}.
+                              {compactTime((coverage()!.capture_start ?? 0) * 1000)}.
                             </p>
                           </Show>
                         </div>
@@ -1319,6 +1301,7 @@ export function ActivityPage() {
           </section>
 
           <aside class="activity-panel activity-evidence" aria-label="Stage evidence">
+            <a class="chip activity-back-list" href="#report-list">↑ Back to list</a>
             <Show
               when={selectedGroup()}
               fallback={
@@ -1346,15 +1329,13 @@ export function ActivityPage() {
                     <p class="activity-evidence-detail">{view().detail}</p>
                     <dl>
                       <dt>Observed</dt>
-                      <dd>{localDateTime(Date.parse(group().latest.occurred_at))}</dd>
+                      <dd>{compactTime(Date.parse(group().latest.occurred_at))}</dd>
                       <dt>Attempts</dt>
                       <dd>
                         {group().attempts || (group().latest.kind === "stage_observed" ? "—" : 1)}
                       </dd>
-                      <dt>Technical stage</dt>
-                      <dd class="mono">{group().stage}</dd>
                       <dt>Latest reason</dt>
-                      <dd class="mono">{group().latest.reason_code || "not recorded"}</dd>
+                      <dd>{plainReason(group().latest.reason_code)}</dd>
                     </dl>
                     <Show
                       when={safeArticleURL(
@@ -1399,6 +1380,7 @@ export function ActivityPage() {
             </Show>
           </aside>
         </div>
+        </Show>
       </main>
 
     </div>

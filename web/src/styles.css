@@ -4014,3 +4014,67 @@ details[open] > summary {
 .evolution-removed { color: var(--text-3); text-decoration: line-through; }
 
 .evolution-grid { align-items: start; }
+
+/* UX-07: one calm state and resilient phone layouts. */
+.state-panel { padding: var(--sp-5); color: var(--text-2); overflow-wrap: anywhere; }
+.state-panel h2 { margin: 0 0 var(--sp-2); color: var(--text); font: 600 var(--fs-xl) var(--ui); }
+.state-panel p { line-height: 1.6; margin-block: var(--sp-2) var(--sp-4); }
+.state-panel details { margin-top: var(--sp-3); font-size: var(--fs-sm); }
+.state-panel summary { cursor: pointer; min-height: 40px; display: flex; align-items: center; }
+.state-panel--offline h2, .state-panel--error h2 { color: var(--warn); }
+.activity-evidence .activity-panel-head { flex-direction: column; align-items: flex-start; }
+.activity-updates { height: 0; min-height: 0; position: relative; z-index: 2; }
+.activity-updates .activity-new { position: absolute; top: 0; right: var(--sp-3); transform: translateY(-100%); }
+.activity-back-list { display: none; }
+.article-meta .ws { max-width: 48%; flex-shrink: 0; }
+.evolution-point-quiet { opacity: .75; }
+.evolution-source-head > span:first-child { font-family: var(--ui); text-transform: none; }
+@media (max-width: 600px) {
+  .activity-shell, .evolution-shell { padding: var(--sp-3); min-width: 0; }
+  .activity-layout, .evolution-layout, .evolution-grid { grid-template-columns: minmax(0, 1fr); }
+  .activity-panel, .activity-intro > div, .activity-panel-head > div { min-width: 0; }
+  .activity-panel-head, .activity-intro { flex-wrap: wrap; }
+  .activity-branch { grid-template-columns: minmax(0, 1fr); }
+  .activity-back-list { display: inline-flex; position: sticky; top: 0; z-index: 3; background: var(--panel); }
+  .evolution-points { display: flex; overflow-x: auto; padding: var(--sp-2); gap: var(--sp-2); }
+  .evolution-point { flex: 0 0 180px; border: 1px solid var(--line); border-radius: var(--r-sm); padding: var(--sp-3); }
+  .evolution-point::before { display: none; }
+  .evolution-timeline { max-height: none; }
+  button, a.chip, .text-btn, select, input, summary { min-height: 40px; }
+  .activity-report-actions, .evolution-source-actions { flex-wrap: wrap; }
+  .activity-report-head { flex-wrap: wrap; }
+  .app-nav { overflow-x: auto; justify-content: flex-start; white-space: nowrap; }
+  .app-nav a { flex-shrink: 0; min-height: 40px; }
+  .app-header .live.pill { font-size: var(--fs-xs); gap: 0; padding: var(--sp-2); }
+  .app-header .live.pill::before { margin: 0; }
+  .article-meta .ws { max-width: 50%; }
+}
+.app-status-dot { display: none; width: 8px; height: 8px; border-radius: var(--r-pill); background: var(--warn); }
+.app-status-dot--ok { background: var(--ok); }
+.app-status-dot--danger { background: var(--danger); }
+@media (max-width: 600px) {
+  .app-header { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .app-status-dot { display: block; grid-column: 3; grid-row: 1; }
+  .app-nav { min-width: 0; }
+  .activity-id-row code { overflow-wrap: anywhere; }
+}
+@media (max-width: 600px) {
+  .evolution-point { align-content: start; }
+  .evolution-point .pill { justify-self: start; align-self: start; }
+  .chip, .ibtn, .text-btn, .wr-globe, .wr-source .source-link, .activity-copy, .activity-field input, .activity-field select, .evolution-navigation .chip { min-height: 40px; }
+  .ibtn, .wr-globe, .activity-copy { min-width: 40px; }
+}
+@media (max-width: 600px) {
+  .app3 .app-status-dot { visibility: hidden; }
+  .app-header .live.pill { position: absolute; top: var(--sp-2); right: var(--sp-1); width: 40px; height: 40px; justify-content: center; border: 0; background: transparent; }
+  .app-connection-label { display: none; }
+  .app-header-controls { display: flex; flex-wrap: wrap; }
+  .app-header .right { margin-left: 0; }
+  .app-header .search { order: 2; flex-basis: 100%; height: 40px; }
+}
+#report-list { scroll-margin-top: 76px; }
+@media (max-width: 600px) {
+  .activity-page .chip, .pf, .pf .x { min-height: 40px; }
+  .pf .x { min-width: 40px; }
+  .text-btn { display: inline-flex; align-items: center; }
+}

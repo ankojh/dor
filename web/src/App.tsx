@@ -1,3 +1,4 @@
+import { StatePanel } from "./ui/state-panel";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import type { Category, Precision, Role, WireRow } from "./gen/dor/v1/dor_pb";
@@ -2334,6 +2335,8 @@ export function App() {
     >
       <AppHeader
         active="globe"
+        status={connection() === "online" ? (health().ok === false ? "warn" : "ok") : connection() === "offline" ? "danger" : "warn"}
+        statusLabel={liveLabel()}
         globeHref={`${location.pathname}${location.search}${location.hash}`}
         processingHref={processingHref(
           focus()?.storyId ?? selectedItem()?.row.storyId ?? null,
@@ -2354,8 +2357,8 @@ export function App() {
             setLayersOpen(false);
           }}
         >
-          {liveLabel().charAt(0) + liveLabel().slice(1).toLowerCase()}
-          {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span>
+          <span class="app-connection-label">{liveLabel().charAt(0) + liveLabel().slice(1).toLowerCase()}
+          {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span></span>
         </button>
         <label class={`search ${searchFocused() ? "focused" : ""}`}>
           <span aria-hidden="true">⌕</span>
@@ -2922,7 +2925,7 @@ export function App() {
             </button>
           </div>
           <p class="feed-state">
-            {paused() ? "List held · globe keeps updating" : connectionStatus().title} ·{" "}
+            {paused() ? "List held · globe keeps updating" : "Latest articles"} ·{" "}
             {arrivalAgeLabel()}
           </p>
           <Show when={paused()}>
@@ -2955,14 +2958,9 @@ export function App() {
           <Show
             when={displayRows().length > 0}
             fallback={
-              <div class="wire-empty">
-                <span class="cap">{connectionStatus().title}</span>
-                <p>
-                  {connection() === "online" && wireRows().length > 0
-                    ? "Connected to the live stream. New articles appear as configured sources publish."
-                    : connectionStatus().body}
-                </p>
-              </div>
+              <StatePanel kind={connection() === "online" ? "empty" : "offline"}
+                title={connectionStatus().title} message={connectionStatus().body}
+                action="Retry" onAction={() => window.location.reload()} />
             }
           >
             <div
@@ -3509,7 +3507,7 @@ export function App() {
             </details>
           </section>
         </Show>
-        <Show when={globe().storyCount === 0}>
+        <Show when={globe().storyCount === 0 && connection() === "online"}>
           <div class="stage-empty glass">
             <h3>
               {connection() === "online"

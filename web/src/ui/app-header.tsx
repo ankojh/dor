@@ -1,6 +1,8 @@
 import { children, Show, type JSX } from "solid-js";
 
 type AppHeaderProps = {
+  status?: "ok" | "warn" | "danger";
+  statusLabel?: string;
   active: "globe" | "processing" | "evolution";
   globeHref: string;
   processingHref: string;
@@ -38,6 +40,7 @@ export function AppHeader(props: AppHeaderProps) {
           Story evolution
         </a>
       </nav>
+      <Show when={props.status}><span class={`app-status-dot app-status-dot--${props.status}`} role="img" aria-label={props.statusLabel || "Connection status"} title={props.statusLabel} /></Show>
       <Show when={controls()}>
         <div class="app-header-controls">{controls()}</div>
       </Show>

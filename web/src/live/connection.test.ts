@@ -19,29 +19,29 @@ describe("connectionStatusCopy", () => {
   it("shows listening copy while online", () => {
     expect(connectionStatusCopy("online")).toEqual({
       title: "Listening",
-      body: "Waiting for the first article. The wire fills as sources publish.",
+      body: "Waiting for the first article. Articles appear as sources publish.",
     });
   });
 
-  it("derives the gateway title from the connection label", () => {
+  it("derives the connection title from the connection label", () => {
     const states: ConnectionState[] = ["connecting", "reconnecting", "offline"];
     for (const state of states) {
       expect(connectionStatusCopy(state).title).toBe(
-        `Gateway ${connectionLabel(state).toLowerCase()}`,
+        `Connection to Dor ${connectionLabel(state).toLowerCase()}`,
       );
     }
-    expect(connectionStatusCopy("connecting").title).toBe("Gateway connecting");
+    expect(connectionStatusCopy("connecting").title).toBe("Connection to Dor connecting");
   });
 
   it("explains each non-online state in its body", () => {
     expect(connectionStatusCopy("connecting").body).toBe(
-      "Connecting to the gateway. The wire fills when the first article arrives.",
+      "Connecting to Dor. Articles appear as sources publish.",
     );
     expect(connectionStatusCopy("reconnecting").body).toBe(
-      "The data worker is reconnecting. Existing rows stay in place.",
+      "The connection to Dor is reconnecting. Existing articles stay in place.",
     );
     expect(connectionStatusCopy("offline").body).toBe(
-      "The data worker is offline. Existing rows stay in place.",
+      "The connection to Dor is offline. Existing articles stay in place.",
     );
   });
 

@@ -1,3 +1,5 @@
+import { StatePanel } from "../ui/state-panel";
+import { displaySourceName } from "../live/source-names";
 import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
@@ -134,8 +136,8 @@ function actionLabel(action: string): string {
 
 function statusLabel(summary: RevisionSummary): string {
   if (summary.baseline) return "First captured state";
-  if (summary.kind === "brief") return "Brief revision";
-  if (summary.kind === "membership") return "Source membership";
+  if (summary.kind === "brief") return "Brief saved";
+  if (summary.kind === "membership") return "Sources recorded";
   return `Revision ${summary.revision}`;
 }
 
@@ -176,7 +178,7 @@ function ArticleRow(props: { article: SnapshotArticle; storyID: string }) {
   return (
     <div class="evolution-source">
       <div class="evolution-source-head">
-        <span class="cap">{props.article.source_name || props.article.source_id || "Source"}</span>
+        <span>{displaySourceName(props.article.source_name || props.article.source_id || "Source")}</span>
         <span class="activity-muted">
           published {compactTime(Date.parse(props.article.published_at))}
         </span>
@@ -446,7 +448,7 @@ export function EvolutionPage() {
       if (destroyed || generation !== detailGeneration) return;
       setDetail(result);
       if (!result.available) {
-        setDetailError(result.reason || "This retained revision is unavailable.");
+        setDetailError(result.reason || "This saved version is unavailable.");
       }
     } catch (error) {
       if (controller.signal.aborted || destroyed || generation !== detailGeneration) return;
@@ -620,6 +622,8 @@ export function EvolutionPage() {
     <div class="activity-page evolution-page">
       <AppHeader
         active="evolution"
+        status={historyError() || detailError() ? "danger" : historyLoading() || historyStale() || detailStale() || page()?.coverage.partial || activeDetail()?.partial || !storyID() ? "warn" : "ok"}
+        statusLabel={historyError() ? "History unavailable" : historyLoading() ? "Loading history" : !storyID() ? "Choose a story" : "History loaded"}
         globeHref={globeHref()}
         processingHref={processingHref()}
         evolutionHref={currentHref()}
@@ -653,18 +657,7 @@ export function EvolutionPage() {
           {(message) => <div class="activity-notice warn">{message()}</div>}
         </Show>
         <Show when={!storyID()}>
-          <div class="activity-empty selection">
-            <p class="cap">No story selected</p>
-            <h2>Choose a story</h2>
-            <p>
-              Open Story evolution from a selected story panel, or use a direct
-              <code> /evolution?story=&lt;id&gt; </code> link. This page never substitutes a
-              different story’s current state.
-            </p>
-            <a class="chip" href="/">
-              Return to the globe
-            </a>
-          </div>
+          <StatePanel kind="empty" title="Choose a story" message="Open Story evolution from a story on the globe to see its saved history." action="Back to globe" href="/" />
         </Show>
 
         <Show when={storyID()}>
@@ -680,20 +673,8 @@ export function EvolutionPage() {
             <Show when={historyTruncated()}><p>Only the first {MAX_HISTORY_PAGES} pages are loaded. Reload or use a revision link to see other retained points.</p></Show>
           </details>
 
-          <Show when={historyError()}>
-            {(message) => (
-              <div class="activity-notice warn" role="status">
-                <span>{message()}</span>
-                <button type="button" class="text-btn" onClick={() => void loadHistory()}>
-                  Retry
-                </button>
-              </div>
-            )}
-          </Show>
-          <Show when={historyStale()}>
-            <div class="activity-notice warn">
-              History refresh failed; showing the last successful retained timeline.
-            </div>
+          <Show when={historyError() || historyStale()}>
+            <StatePanel kind="offline" title="Story history unavailable" message={items().length ? "Dor couldn’t refresh this right now; the last saved history remains visible." : "Dor couldn’t load this right now."} detail={historyError()} action="Retry" onAction={() => void loadHistory()} />
           </Show>
           <Show when={newerAvailable()}>
             <div class="activity-notice">
@@ -705,12 +686,12 @@ export function EvolutionPage() {
           </Show>
 
           <div class="evolution-layout">
-            <aside class="activity-panel evolution-timeline" aria-label="Retained revisions">
+            <aside class="activity-panel evolution-timeline" aria-label="Saved versions">
               <div class="activity-panel-head">
                 <div>
                   <h2>Recorded changes</h2>
                   <p class="activity-muted">
-                    Only retained revisions and relationship events appear here.
+                    Only saved versions and relationship events appear here.
                   </p>
                 </div>
               </div>
@@ -735,7 +716,7 @@ export function EvolutionPage() {
                       return (
                         <button
                           type="button"
-                          class={`evolution-point ${
+                          class={`evolution-point ${chips.length ? "" : "evolution-point-quiet"} ${
                             requestedRevision() === revision.revision ? "selected" : ""
                           }`}
                           aria-pressed={requestedRevision() === revision.revision}
@@ -776,12 +757,7 @@ export function EvolutionPage() {
                   }}
                 </For>
               </div>
-              <Show when={items().length === 0 && !historyLoading() && !historyError()}>
-                <p class="activity-empty">
-                  No retained story history. Capture begins when enabled; earlier knowledge is not
-                  reconstructed from publication dates.
-                </p>
-              </Show>
+
             </aside>
 
             <section class="activity-panel evolution-main" aria-label="Selected recorded state">
@@ -795,7 +771,7 @@ export function EvolutionPage() {
                   </h2>
                   <p>
                     {revisionInvalid()
-                      ? "Use a positive retained revision number."
+                      ? "Use a positive saved version number."
                       : "It may have expired or been pruned."}{" "}
                     Current story content is not substituted under a historical label.
                   </p>
@@ -806,31 +782,11 @@ export function EvolutionPage() {
               </Show>
 
               <Show when={!requestedMissing()}>
-                <Show when={historyError() && items().length === 0 && !historyLoading()}>
-                  <div class="activity-empty selection">
-                    <p class="cap">History unavailable</p>
-                    <h2>Retained story history could not be read</h2>
-                    <p>{historyError()}</p>
-                    <p class="activity-muted">
-                      No current story content is substituted. Try again or return to the globe.
-                    </p>
-                    <a class="chip" href={globeHref()}>
-                      Open current story on the globe
-                    </a>
-                  </div>
-                </Show>
                 <Show when={(historyLoading() || detailLoading()) && !activeDetail()}>
-                  <p class="activity-empty">Loading retained revision…</p>
+                  <StatePanel kind="loading" title="Loading story history" message="Dor is loading this saved version." />
                 </Show>
                 <Show when={detailError()}>
-                  {(message) => (
-                    <div class="activity-notice warn">
-                      <span>{message()}</span>
-                      <button type="button" class="text-btn" onClick={selectCurrent}>
-                        Return to current
-                      </button>
-                    </div>
-                  )}
+                  {(message) => <StatePanel kind="error" title="Saved version unavailable" message="Dor couldn’t load this right now." detail={message()} action="Back to current" onAction={selectCurrent} />}
                 </Show>
                 <Show when={detailStale()}>
                   <div class="activity-notice warn">
@@ -872,7 +828,7 @@ export function EvolutionPage() {
                           when={previousSummary()}
                           fallback={
                             <p class="activity-note">
-                              First captured state. No earlier retained revision exists for
+                              First captured state. No earlier saved version exists for
                               comparison; earlier publication dates do not prove what Dor knew.
                             </p>
                           }
@@ -953,10 +909,10 @@ export function EvolutionPage() {
                             ? `Category · ${provenance(data().snapshot.category_backend!)}`
                             : "Category"}
                         </span>
-                        <h2>
-                          {data().snapshot.title ||
-                            (data().redacted ? "Title withheld" : "Untitled story")}
-                        </h2>
+                        <Show when={data().snapshot.title !== latestRevision()?.title || data().redacted}>
+                          <p class="cap">Headline at this point</p>
+                          <h2>{data().snapshot.title || (data().redacted ? "Title withheld" : "Untitled story")}</h2>
+                        </Show>
                         <div class="evolution-facts">
                           <span style={`color:${hexColor(data().snapshot.category)}`}>
                             {data().redacted && !data().snapshot.category_backend
@@ -1049,7 +1005,7 @@ export function EvolutionPage() {
                             when={displayedRelationships().length > 0}
                             fallback={
                               <p class="activity-note">
-                                No relationship observations were retained at this revision. Absence
+                                No relationship records were retained at this revision. Absence
                                 is not proof that no relationship existed.
                               </p>
                             }
@@ -1059,10 +1015,7 @@ export function EvolutionPage() {
                                 {(relationship) => (
                                   <div class="evolution-relation">
                                     <div class="activity-async-head">
-                                      <span class="cap">
-                                        {relationTypeLabel(relationship.type)} ·{" "}
-                                        {relationDirectionLabel(relationship.direction)}
-                                      </span>
+                                      <span>Related story</span>
                                       <Show when={relationship.unverified}>
                                         <span class="approx">UNVERIFIED</span>
                                       </Show>
@@ -1075,9 +1028,11 @@ export function EvolutionPage() {
                                           : "Captured related-story label unavailable"}
                                     </p>
                                     <p class="activity-muted">
-                                      Recorded strength {relationship.strength.toFixed(2)} · not a
-                                      calibrated probability. Generation {relationship.generation}.
+                                      Link strength <meter min="0" max="1" value={relationship.strength} title={`Recorded strength ${relationship.strength.toFixed(2)}; not a calibrated probability`}>{relationship.strength.toFixed(2)}</meter>
                                     </p>
+                                    <details><summary>Relationship details</summary>
+                                      <p>{relationTypeLabel(relationship.type)} · {relationDirectionLabel(relationship.direction)} · Generation {relationship.generation}</p>
+                                    </details>
                                     <a
                                       class="text-btn"
                                       href={globeHref(relationship.related_story_id)}
@@ -1186,17 +1141,7 @@ export function EvolutionPage() {
                     revisionsList().length === 0
                   }
                 >
-                  <div class="activity-empty selection">
-                    <p class="cap">No retained history</p>
-                    <h2>No revision is available for this story</h2>
-                    <p>
-                      Capture begins when enabled. This page does not substitute current story
-                      content or recreate an earlier state from publication dates.
-                    </p>
-                    <a class="chip" href={globeHref()}>
-                      Open current story on the globe
-                    </a>
-                  </div>
+                  <StatePanel kind="empty" title="No saved history" message="No saved version is available for this story; earlier states are never recreated from publication dates." action="Back to globe" href={globeHref()} />
                 </Show>
               </Show>
             </section>

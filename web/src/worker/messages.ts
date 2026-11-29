@@ -69,6 +69,8 @@ export type WorkerInit = {
   init: FakeInit;
   summaries: LiveStory[];
   recentWire: WireRow[];
+  relations?: Link[];
+  storyMetadata?: Story[];
   match: MatchSummary;
 };
 export type StoryPatch = StoryOp & {
@@ -78,6 +80,8 @@ export type StoryPatch = StoryOp & {
   mercLo?: Float32Array;
 };
 export type LinkPatch = LinkOp & {
+  relation?: Link;
+  arrival?: boolean;
   reset?: boolean;
   arcs?: ArcArrays;
   direction?: number;
@@ -89,6 +93,9 @@ export type MatchBytes = { indices: Uint16Array; dimmed: Uint8Array };
 /** Whether a filter/prompt is active and how many live stories match it. */
 export type MatchSummary = { active: boolean; matched: number; total: number };
 export type WorkerPatch = {
+  storyMetadata?: Story[];
+  removedStoryIds?: string[];
+  relationChanges?: Array<{ op: "upsert" | "remove"; a: string; b: string; relation?: Link }>;
   type: "patch";
   seq: number;
   storyCapacity: number;
@@ -139,7 +146,7 @@ export type WireFilters = {
 
 /** Main -> worker controls. */
 export type WorkerCommand =
-  | { type: "start"; mode: "live" | "mock" | "perf" | "wirefixture" }
+  | { type: "start"; mode: "live" | "mock" | "perf" | "wirefixture"; since?: number }
   | { type: "frame" }
   | { type: "refresh" }
   | { type: "focus"; storyId: string }

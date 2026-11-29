@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/ankojh/dor/internal/httpguard"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/matcher"
+	"github.com/ankojh/dor/internal/newsreset"
 	"github.com/ankojh/dor/internal/ops"
 	"github.com/ankojh/dor/internal/push"
 	"github.com/ankojh/dor/internal/record"
@@ -103,7 +105,18 @@ type config struct {
 	alertRate       time.Duration
 }
 
+var errNewsReset = errors.New("news reset requested")
+
 func runCommand(args []string) error {
+	for {
+		err := runOnce(args)
+		if err != errNewsReset {
+			return err
+		}
+	}
+}
+
+func runOnce(args []string) (resultErr error) {
 	cfg := config{
 		agents:          envOr("DOR_AGENTS", "all"),
 		natsURL:         envOr("DOR_NATS_URL", ""),
@@ -271,8 +284,33 @@ func runCommand(args []string) error {
 	defer func() {
 		if err := b.Close(); err != nil {
 			logger.Warn("bus close", "err", err)
+			resultErr = errors.Join(resultErr, err)
 		}
 	}()
+	resetJournal, err := newsreset.Read(ctx, b)
+	if err != nil {
+		return fmt.Errorf("news reset journal: %w", err)
+	}
+	if resetJournal.ID != "" && resetJournal.State != "done" {
+		if !b.Embedded() || cfg.agents != "all" {
+			return errors.New("Start fresh is only available when Dor runs as a single process")
+		}
+		resetStore, err := store.Open(ctx, store.Config{URL: cfg.dbURL, MaxConns: int32(cfg.dbMaxConns)})
+		if err != nil {
+			return fmt.Errorf("pending news reset requires Postgres: %w", err)
+		}
+		resetErr := newsreset.Resume(ctx, b, resetStore.ClearNews)
+		resetStore.Close()
+		if resetErr != nil {
+			return fmt.Errorf("news reset failed; refusing to start agents: %w", resetErr)
+		}
+		resetJournal, err = newsreset.Read(ctx, b)
+		if err != nil {
+			return err
+		}
+	}
+	var background sync.WaitGroup
+	defer func() { stop(); background.Wait() }()
 
 	metrics := agents.NewMetrics()
 
@@ -351,6 +389,7 @@ func runCommand(args []string) error {
 			defer cancel()
 			if err := dbWriter.Close(closeCtx); err != nil {
 				logger.Warn("store writer close", "err", err)
+				resultErr = errors.Join(resultErr, err)
 			}
 			dbStore.Close()
 		}()
@@ -374,12 +413,14 @@ func runCommand(args []string) error {
 			defer cancel()
 			if err := recorder.Close(closeCtx); err != nil {
 				logger.Warn("activity recorder close", "err", err)
+				resultErr = errors.Join(resultErr, err)
 			}
 		}()
 		logger.Info("processing activity capture ready", "retention", activity.FormatCoverage(cfg.activityRetention))
 	}
 	if dbStore != nil && cfg.historyRetention > 0 {
-		go history.RunPruner(ctx, dbStore.Pool(), cfg.historyRetention, logger)
+		background.Add(1)
+		go func() { defer background.Done(); history.RunPruner(ctx, dbStore.Pool(), cfg.historyRetention, logger) }()
 		logger.Info("story history capture ready", "retention", activity.FormatCoverage(cfg.historyRetention))
 	}
 
@@ -416,7 +457,8 @@ func runCommand(args []string) error {
 			}
 		}, dbWriter.SetMaintenanceBlocked)
 	}
-	go maintenanceRuntime.Start(ctx)
+	background.Add(1)
+	go func() { defer background.Done(); maintenanceRuntime.Start(ctx) }()
 	logger.Info("maintenance runtime ready", "runtime_id", runtimeID)
 
 	// dbWriter is a *store.Writer: assigning it directly to an interface when
@@ -538,10 +580,32 @@ func runCommand(args []string) error {
 		supervisor.Start(ctx)
 	}
 	opsHTTP := ops.NewHTTP(b, supervisor, logger)
+	resetRequested := make(chan struct{}, 1)
+	var resetMu sync.Mutex
+	opsHTTP.NewsReset = func(requestCtx context.Context) (any, error) {
+		resetMu.Lock()
+		defer resetMu.Unlock()
+		if !b.Embedded() || cfg.agents != "all" {
+			return nil, errors.New("Start fresh is only available when Dor runs as a single process")
+		}
+		if dbStore == nil || cfg.recordDir != "" {
+			return nil, errors.New("Start fresh requires Postgres and recording mode must be off")
+		}
+		journal, err := newsreset.Request(requestCtx, b)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case resetRequested <- struct{}{}:
+		default:
+		}
+		return journal, nil
+	}
 
 	var gw *gateway.Server
 	if cfg.gatewayAddr != "" && runsGateway(cfg.agents) {
 		gwCfg := gateway.Config{
+			ResetAt: resetJournal.Cutoff,
 			Addr:    cfg.gatewayAddr,
 			ID:      cfg.gatewayID,
 			Origins: splitList(cfg.gatewayOrigins),
@@ -610,6 +674,8 @@ func runCommand(args []string) error {
 	exitReason := "signal"
 	select {
 	case <-ctx.Done():
+	case <-resetRequested:
+		exitReason = "news reset"
 	case err := <-adminErr:
 		logger.Error("admin server failed", "err", err)
 		exitReason = "admin error"
@@ -624,6 +690,7 @@ func runCommand(args []string) error {
 		adminCtx, adminCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 		if err := admin.Shutdown(adminCtx); err != nil {
 			logger.Warn("admin shutdown", "err", err)
+			resultErr = errors.Join(resultErr, err)
 		}
 		adminCancel()
 	}
@@ -631,6 +698,7 @@ func runCommand(args []string) error {
 		gwCtx, gwCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 		if err := gw.Stop(gwCtx); err != nil {
 			logger.Warn("gateway shutdown", "err", err)
+			resultErr = errors.Join(resultErr, err)
 		}
 		gwCancel()
 	}
@@ -639,17 +707,31 @@ func runCommand(args []string) error {
 	}
 	if err := runner.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("agent shutdown", "err", err)
+		resultErr = errors.Join(resultErr, err)
+	}
+	if textSvc != nil {
+		resultErr = errors.Join(resultErr, textSvc.Close(shutdownCtx))
+	}
+	if matcherSvc != nil {
+		resultErr = errors.Join(resultErr, matcherSvc.Close(shutdownCtx))
 	}
 	if closer, ok := enrichmentDeps.Enricher.(io.Closer); ok {
 		if err := closer.Close(); err != nil {
 			logger.Warn("enricher close", "err", err)
+			resultErr = errors.Join(resultErr, err)
 		}
 	}
 	if exitReason == "admin error" {
 		return errors.New("admin server failed")
 	}
 	logger.Info("stopped")
-	return nil
+	if exitReason == "news reset" {
+		if resultErr != nil {
+			return fmt.Errorf("news reset shutdown failed; restart to resume: %w", resultErr)
+		}
+		return errNewsReset
+	}
+	return resultErr
 }
 
 // newDurableWriterOptions starts from the documented production defaults and

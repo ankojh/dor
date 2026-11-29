@@ -269,6 +269,8 @@ layout(location = 11) in float aArcLength;
 uniform sampler2D uArcFocusTex;
 uniform sampler2D uArcDirTex;
 uniform vec3 uLinkColors[3];
+uniform vec2 uArrivalPulses[64];
+uniform float uReducedMotion;
 
 out float vSidePx;
 out float vCorePx;
@@ -277,6 +279,7 @@ out float vAlpha;
 out float vStrength;
 out float vDashed;
 out float vPulse;
+out float vArrivalAge;
 out float vDirection;
 out float vSeed;
 out vec3 vColor;
@@ -322,8 +325,11 @@ void main() {
   vStrength = strength;
   vDashed = step(1.5, aType);
   vDirection = direction;
-  vPulse = (1.0 - vDashed) * (1.0 - second) * step(DOR_PULSE_1, strength) *
-    (1.0 - (1.0 - step(0.5, state)) * uHasFocus) * (1.0 - uDropPulses);
+  vArrivalAge = -1.0;
+  for (int eventIndex = 0; eventIndex < 64; eventIndex++) {
+    if (uArrivalPulses[eventIndex].x == aLink) vArrivalAge = uTime - uArrivalPulses[eventIndex].y;
+  }
+  vPulse = (1.0 - vDashed) * step(0.0, focus.w) * (1.0 - uDropPulses) * (1.0 - uReducedMotion);
   vSeed = fract(sin(aLink * 3.71) * 43758.5453);
   vColor = uLinkColors[int(aType)];
 }
@@ -342,6 +348,7 @@ in float vAlpha;
 in float vStrength;
 in float vDashed;
 in float vPulse;
+in float vArrivalAge;
 in float vDirection;
 in float vSeed;
 in vec3 vColor;
@@ -362,17 +369,10 @@ void main() {
 
   float pulse = 0.0;
   // Direction says which story acted on the other. UNCLEAR (2) never pulses.
-  if (vPulse > 0.5 && vDirection < 1.5) {
+  if (vPulse > 0.5 && vDirection < 1.5 && vArrivalAge >= 0.0 && vArrivalAge <= 2.0) {
     float along = vDirection > 0.5 ? 1.0 - vT : vT;
-    float speed = 0.15 + 0.35 * vStrength;
-    float count = vStrength >= DOR_PULSE_2 ? 2.0 : 1.0;
-    for (int i = 0; i < 2; i++) {
-      if (float(i) >= count) break;
-      float p = fract(uTime * speed + vSeed + float(i) / count);
-      float delta = abs(along - p);
-      delta = min(delta, 1.0 - delta);
-      pulse = max(pulse, (1.0 - smoothstep(0.004, 0.014, delta)) * vAlpha);
-    }
+    float delta = abs(along - vArrivalAge / 2.0);
+    pulse = (1.0 - smoothstep(0.004, 0.025, delta)) * vAlpha;
   }
 
   vec3 color = mix(vColor, vec3(1.0), pulse);
@@ -394,6 +394,7 @@ layout(location = 6) in float aStoryIndex;
 uniform vec3 uCategoryColors[11];
 uniform sampler2D uFocusTex;
 uniform float uReducedMotion;
+uniform float uArrivalHover;
 
 out vec2 vLocal;
 out float vRadius;
@@ -435,6 +436,11 @@ void main() {
     vDim = DOR_RIPPLE_DIM;
   }
   vColor = uCategoryColors[int(aCategory)];
+  if (aStoryIndex >= 0.0 && aStoryIndex == uArrivalHover) {
+    vColor = mix(vColor, vec3(1.0), 0.7);
+    vIntensity = max(vIntensity, 1.0);
+    vDim = 1.0;
+  }
 }
 `;
 

@@ -106,6 +106,7 @@ func (p PushConfig) Available() (bool, string) {
 
 // Config configures one gateway process.
 type Config struct {
+	ResetAt  int64
 	Addr     string
 	ID       string
 	Origins  []string
@@ -126,6 +127,7 @@ type Config struct {
 
 // Server is one gateway replica.
 type Server struct {
+	wg      sync.WaitGroup
 	cfg     Config
 	log     *slog.Logger
 	hub     *hub
@@ -239,7 +241,13 @@ func New(cfg Config) (*Server, error) {
 	// Order: trusted Host/origin boundary, then the anonymous session, then
 	// the coarse IP backstop, so per-route session limits and handlers can
 	// both see the session id.
-	handler := s.guard.Middleware(s.sessions.Middleware(s.apiBackstop.Middleware(s.servingMiddleware(mux))))
+	resetMetadata := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cfg.ResetAt > 0 {
+			w.Header().Set("X-Dor-Reset-At", fmt.Sprint(cfg.ResetAt))
+		}
+		mux.ServeHTTP(w, r)
+	})
+	handler := s.guard.Middleware(s.sessions.Middleware(s.apiBackstop.Middleware(s.servingMiddleware(resetMetadata))))
 	s.http = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	return s, nil
 }
@@ -279,13 +287,15 @@ func (s *Server) Start(ctx context.Context) error {
 	s.runCtx = runCtx
 	s.cancel = cancel
 
+	s.wg.Add(2)
 	go func() {
+		defer s.wg.Done()
 		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.setError(err)
 			s.log.Error("gateway http server stopped", "err", err)
 		}
 	}()
-	go s.consumeLoop(runCtx)
+	go func() { defer s.wg.Done(); s.consumeLoop(runCtx) }()
 	select {
 	case <-s.ready:
 		s.mu.Lock()
@@ -350,6 +360,13 @@ func (s *Server) Stop(ctx context.Context) error {
 			s.cc.Stop()
 		}
 		s.hub.closeAll()
+		done := make(chan struct{})
+		go func() { s.wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			err = errors.Join(err, ctx.Err())
+		}
 		// Leave a short-lived serving=false lease so a concurrent maintenance
 		// exclusion has explicit proof this process stopped; the bucket TTL
 		// retires it afterward.

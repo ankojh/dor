@@ -36,11 +36,15 @@ type TextSink interface {
 
 // Service reads and fills the storytext/linktext caches in live_state.
 type Service struct {
-	bus  *bus.Bus
-	log  *slog.Logger
-	llm  Completer
-	sink TextSink
-	now  func() time.Time
+	background context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	closed     bool
+	bus        *bus.Bus
+	log        *slog.Logger
+	llm        Completer
+	sink       TextSink
+	now        func() time.Time
 
 	kvOnce sync.Once
 	kv     jetstream.KeyValue
@@ -53,16 +57,19 @@ type Service struct {
 
 // New builds the service. llm may be nil: every request returns the fallback.
 func New(b *bus.Bus, log *slog.Logger, l Completer) *Service {
+	background, cancel := context.WithCancel(context.Background())
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Service{
-		bus:    b,
-		log:    log,
-		llm:    l,
-		now:    time.Now,
-		sem:    make(chan struct{}, 2),
-		flight: make(map[string]bool),
+		background: background,
+		cancel:     cancel,
+		bus:        b,
+		log:        log,
+		llm:        l,
+		now:        time.Now,
+		sem:        make(chan struct{}, 2),
+		flight:     make(map[string]bool),
 	}
 }
 
@@ -338,13 +345,15 @@ func (s *Service) PrefetchLink(a, b string) {
 
 func (s *Service) prefetch(key string, fn func(context.Context)) {
 	s.mu.Lock()
-	if s.flight[key] {
+	if s.closed || s.flight[key] {
 		s.mu.Unlock()
 		return
 	}
 	s.flight[key] = true
+	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
+		defer s.wg.Done()
 		defer func() {
 			s.mu.Lock()
 			delete(s.flight, key)
@@ -354,12 +363,29 @@ func (s *Service) prefetch(key string, fn func(context.Context)) {
 		case s.sem <- struct{}{}:
 		case <-time.After(5 * time.Second):
 			return
+		case <-s.background.Done():
+			return
 		}
 		defer func() { <-s.sem }()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(s.background, 2*time.Minute)
 		defer cancel()
 		fn(ctx)
 	}()
+}
+
+func (s *Service) Close(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.cancel()
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Service) sources(ctx context.Context, kv jetstream.KeyValue, meta live.StoryMeta) []llm.Source {

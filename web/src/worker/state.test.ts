@@ -188,6 +188,82 @@ describe("LiveState snapshot and incremental patches", () => {
     state.snapshot([story({ id: "a" })], [], [], 1);
     expect(state.flush(EPOCH)).toBeNull();
   });
+
+  it("includes raw initial relations in the init for arrival context", () => {
+    const relation = link("a", "b", { type: 1, dir: 1, strength: 0.82, unverified: true });
+    const state = new LiveState(EPOCH);
+
+    const init = state.snapshot([story({ id: "a" }), story({ id: "b" })], [relation], [], 1);
+
+    expect(init.relations).toEqual([relation]);
+    expect(init.relations?.[0]).toMatchObject({
+      a: "a",
+      b: "b",
+      type: 1,
+      dir: 1,
+      strength: 0.82,
+      unverified: true,
+    });
+  });
+
+  it("includes the raw relation on a new link patch and on later metadata updates", () => {
+    const state = new LiveState(EPOCH);
+    state.snapshot([story({ id: "a" }), story({ id: "b" })], [], [], 1);
+
+    const first = link("a", "b", { type: 0, dir: 0, strength: 0.4 });
+    state.apply(linkUpsert(2, first));
+    let patch = state.flush(EPOCH)!;
+    expect(patch.links[0]!.relation).toEqual(first);
+
+    const updated = link("a", "b", { type: 1, dir: 1, strength: 0.9, unverified: true });
+    state.apply(linkUpsert(3, updated));
+    patch = state.flush(EPOCH)!;
+    expect(patch.links[0]!.relation).toEqual(updated);
+    expect(patch.links[0]!.relation).toMatchObject({ type: 1, dir: 1, unverified: true });
+  });
+});
+
+describe("LiveState start-fresh cutoff", () => {
+  it("filters pre-cutoff stories, their links and their recent wire from init", () => {
+    const cutoff = BigInt(Math.floor(EPOCH / 1000) - 10);
+    const oldStory = story({ id: "old", firstSeen: cutoff - 1n });
+    const freshStory = story({ id: "fresh", firstSeen: cutoff + 1n });
+    const state = new LiveState(EPOCH);
+    state.since = Number(cutoff);
+
+    const init = state.snapshot(
+      [oldStory, freshStory],
+      [link("old", "fresh")],
+      [
+        wireRow({ storyId: "old", articleId: "old-wire" }),
+        wireRow({ storyId: "fresh", articleId: "fresh-wire" }),
+      ],
+      1,
+    );
+
+    expect(init.summaries.map((entry) => entry.story.id)).toEqual(["fresh"]);
+    expect(init.relations).toEqual([]);
+    expect(init.recentWire.map((row) => row.articleId)).toEqual(["fresh-wire"]);
+    expect(state.stories.has("old")).toBe(false);
+    expect(state.wire.has("old-wire")).toBe(false);
+  });
+
+  it("ignores pre-cutoff story and wire deltas but accepts post-cutoff rows", () => {
+    const cutoff = BigInt(Math.floor(EPOCH / 1000) - 10);
+    const state = new LiveState(EPOCH);
+    state.since = Number(cutoff);
+    state.snapshot([], [], [], 1);
+
+    state.apply(storyUpsert(2, story({ id: "old", firstSeen: cutoff - 1n })));
+    state.apply(wireDelta(3, wireRow({ storyId: "old", articleId: "old-wire" })));
+    expect(state.flush(EPOCH)).toBeNull();
+
+    state.apply(storyUpsert(4, story({ id: "fresh", firstSeen: cutoff + 1n })));
+    state.apply(wireDelta(5, wireRow({ storyId: "fresh", articleId: "fresh-wire" })));
+    const patch = state.flush(EPOCH)!;
+    expect(patch.stories.some((op) => op.op === "add" && op.title === "Story fresh")).toBe(true);
+    expect(patch.wire.map((row) => row.articleId)).toEqual(["fresh-wire"]);
+  });
 });
 
 describe("LiveState epoch", () => {
@@ -235,14 +311,17 @@ describe("LiveState slot removal and reuse", () => {
     expect(patch.links[0]!.op).toBe("remove");
   });
 
-  it("keeps a story with no location in the map but assigns it no slot or patch", () => {
+  it("keeps a story with no location in the map but assigns it no slot or geometry", () => {
     const state = new LiveState(EPOCH);
     state.snapshot([], [], [], 1);
     state.apply(storyUpsert(2, unlocatedStory("ghost")));
-    // The story record is kept (it may gain a location later), but it never
-    // reaches the GPU slot table, so there is nothing to patch.
+    // The story record is kept (it may gain a location later) and its metadata
+    // reaches the list, but it never reaches the GPU slot table.
     expect(state.stories.has("ghost")).toBe(true);
-    expect(state.flush(EPOCH)).toBeNull();
+    const patch = state.flush(EPOCH)!;
+    expect(patch.stories).toEqual([]);
+    expect(patch.storyCount).toBe(0);
+    expect(patch.storyMetadata?.map((story) => story.id)).toEqual(["ghost"]);
   });
 
   it("grows story capacity once the free list is exhausted", () => {
@@ -378,7 +457,11 @@ describe("LiveState adjacency and link metadata", () => {
     const state = new LiveState(EPOCH);
     state.snapshot([story({ id: "a" })], [], [], 1);
     state.apply(linkUpsert(2, link("a", "missing")));
-    expect(state.flush(EPOCH)).toBeNull();
+    // No arc geometry without both endpoints placed, but the relation itself
+    // still reaches the list (summary and context line).
+    const relationOnly = state.flush(EPOCH)!;
+    expect(relationOnly.links).toEqual([]);
+    expect(relationOnly.relationChanges).toMatchObject([{ op: "upsert", a: "a", b: "missing" }]);
 
     state.apply(wireDelta(3, wireRow({ storyId: "a" })));
     const patch = state.flush(EPOCH)!;

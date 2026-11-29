@@ -1,7 +1,8 @@
 import { StatePanel } from "./ui/state-panel";
+import { StartFresh, readSince } from "./ui/start-fresh";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import type { Category, Precision, Role, WireRow } from "./gen/dor/v1/dor_pb";
+import type { Category, Link, Precision, Role, WireRow } from "./gen/dor/v1/dor_pb";
 import { afterShellPaint } from "./globe/load";
 import { createFocusHandler } from "./globe/focus-events";
 import { shouldIgnoreGlobeKeys, isTypingTarget } from "./keyboard";
@@ -98,7 +99,7 @@ type WireItem = {
   hydrated: boolean;
 };
 
-type DisplayRow = { kind: "article"; key: string; item: WireItem };
+type DisplayRow = { kind: "article"; key: string; item: WireItem; folded?: number };
 
 /** Live arrivals keep their New text-and-background treatment this long. */
 const NEW_TREATMENT_MS = 8_000;
@@ -421,6 +422,7 @@ async function fetchStoryBrief(storyId: string): Promise<StoryText> {
 }
 
 export function App() {
+  const since = readSince(location.search);
   let mapContainer!: HTMLDivElement;
   let scrollElement!: HTMLDivElement;
   let searchInput!: HTMLInputElement;
@@ -459,6 +461,7 @@ export function App() {
   // Live story titles and source counts for wire join lines. A version signal
   // makes the map reactive without copying thousands of entries per patch.
   type LocatedWireStory = WireStoryContext & {
+    firstSeen: number;
     index: number;
     location: { lng: number; lat: number };
   };
@@ -481,6 +484,7 @@ export function App() {
       const previous = storyContexts.get(id);
       if (
         previous?.title === title &&
+        previous.firstSeen === Number(entry.story.firstSeen) * 1000 &&
         previous.sourceCount === sourceCount &&
         previous.place === place &&
         previous.index === entry.index &&
@@ -493,6 +497,7 @@ export function App() {
       if (oldId && oldId !== id) storyContexts.delete(oldId);
       storyContextSlots.set(entry.index, id);
       storyContexts.set(id, {
+        firstSeen: Number(entry.story.firstSeen) * 1000,
         title,
         sourceCount,
         place,
@@ -515,7 +520,82 @@ export function App() {
     return storyId ? storyContexts.get(storyId) : undefined;
   };
   const [freshKeys, setFreshKeys] = createSignal<Set<string>>(new Set<string>());
+  const seenArrivalKeys = new Set<string>();
+  const seenPairs = new Set<string>();
+  const newPairs = new Map<string, number>();
+  const relations = new Map<string, Link>();
+  const relationSlots = new Map<number, string>();
+  const [relationVersion, setRelationVersion] = createSignal(0);
+  const [pendingLinks, setPendingLinks] = createSignal(0);
+  const [arrivalHover, setArrivalHover] = createSignal<string | null>(null);
+  const [expandedCoverage, setExpandedCoverage] = createSignal(new Set<string>());
+  const pairKey = (link: Link): string => JSON.stringify([link.a, link.b].sort());
+  const relationContext = (
+    storyId: string,
+    receivedAt: number,
+  ): { text: string; fresh: boolean } | undefined => {
+    relationVersion();
+    const touching = [...relations.entries()].filter(
+      ([, link]) => link.a === storyId || link.b === storyId,
+    );
+    touching.sort(
+      ([firstKey, first], [secondKey, second]) =>
+        Number(newPairs.has(secondKey)) - Number(newPairs.has(firstKey)) ||
+        first.type - second.type ||
+        second.strength - first.strength,
+    );
+    for (const [key, link] of touching) {
+      const other = storyContext(link.a === storyId ? link.b : link.a);
+      if (!other?.title) continue;
+      const outgoing =
+        (link.dir === 0 && link.a === storyId) ||
+        (link.dir === 1 && link.b === storyId);
+      const label =
+        link.unverified || link.type === 2 || link.dir === 2
+          ? "Related to"
+          : link.type === 1
+            ? outgoing
+              ? "Prompted"
+              : "Reaction to"
+            : outgoing
+              ? "Caused"
+              : "Caused by";
+      return { text: `${label} ${other.title}`, fresh: (newPairs.get(key) ?? 0) >= receivedAt };
+    }
+  };
+  const arrivalKind = (item: WireItem): "New story" | "+1 source" => {
+    const context = storyContext(item.row.storyId);
+    return context?.firstSeen
+      ? Math.abs(item.receivedAt - context.firstSeen) <= 120_000
+        ? "New story"
+        : "+1 source"
+      : (context?.sourceCount ?? 1) <= 1
+        ? "New story"
+        : "+1 source";
+  };
+  const pendingSummary = (): string => {
+    pendingNew();
+    const stories = new Set<string>();
+    const updates = new Set<string>();
+    let updateCount = 0;
+    for (const item of pendingWire) {
+      if (item.hydrated) continue;
+      if (arrivalKind(item) === "New story") stories.add(item.row.storyId || item.key);
+      else {
+        updateCount++;
+        updates.add(item.row.storyId || item.key);
+      }
+    }
+    return `${stories.size} new stories · ${updateCount} updates to ${updates.size} stories · ${pendingLinks()} new links`;
+  };
   const [pausedByUser, setPausedByUser] = createSignal(false);
+  createEffect(() => {
+    const storyId = arrivalHover();
+    const marked = storyId && wireRows().some(
+      (item) => item.row.storyId === storyId && freshKeys().has(item.key),
+    );
+    liveGlobe?.setArrivalHover(marked ? storyId : null);
+  });
   const [scrollTop, setScrollTop] = createSignal(0);
   const [wireOverflow, setWireOverflow] = createSignal(false);
   const [selectedArticle, setSelectedArticle] = createSignal<string | null>(null);
@@ -819,7 +899,7 @@ export function App() {
     prompts().some((prompt) => row.approxPrompts.includes(prompt));
 
   const visibleWireRows = createMemo(() => {
-    let rows = wireRows();
+    let rows = wireRows().filter((item) => item.receivedAt >= since * 1000);
     const active = filters();
     if (active.categories.length > 0) {
       const wanted = new Set(active.categories);
@@ -941,13 +1021,27 @@ export function App() {
   };
 
   const displayRows = createMemo<DisplayRow[]>(() => {
-    // Every delivered article stays represented as its own row; GDELT bulk
-    // rows are no longer collapsed by source/time, so none are hidden behind
-    // an expandable "+N more" burst.
-    return visibleWireRows().map((item) => ({
+    const rows = visibleWireRows();
+    const groups = new Map<string, { anchor: WireItem; count: number }>();
+    const hidden = new Set<string>();
+    const counts = new Map<string, number>();
+    for (const item of [...rows].reverse()) {
+      if (item.hydrated || !item.row.storyId || arrivalKind(item) !== "+1 source") continue;
+      let group = groups.get(item.row.storyId);
+      if (!group || item.receivedAt - group.anchor.receivedAt > 60_000) {
+        group = { anchor: item, count: 0 };
+        groups.set(item.row.storyId, group);
+      }
+      group.count++;
+      if (group.count < 3) continue;
+      counts.set(group.anchor.key, (counts.get(group.anchor.key) ?? 0) + 1);
+      if (!expandedCoverage().has(group.anchor.key)) hidden.add(item.key);
+    }
+    return rows.filter((item) => !hidden.has(item.key)).map((item) => ({
       kind: "article",
       key: item.key,
       item,
+      folded: counts.get(item.key),
     }));
   });
 
@@ -1172,12 +1266,14 @@ export function App() {
     }
   };
 
-  // Mark a freshly received live article "New" for 8 s. Snapshot hydration,
-  // filter snapshots, replayed known ids and metadata updates never call this.
-  const markNew = (keys: string[]): void => {
+  const markNew = (items: WireItem[]): void => {
+    const keys = items
+      .filter((item) => item.receivedAt + 120_000 > Date.now())
+      .map((item) => item.key);
     if (keys.length === 0) return;
-    const expiresAt = Date.now() + NEW_TREATMENT_MS;
-    for (const key of keys) newExpiry.set(key, expiresAt);
+    for (const item of items) {
+      if (keys.includes(item.key)) newExpiry.set(item.key, item.receivedAt + 120_000);
+    }
     setFreshKeys((previous) => {
       const next = new Set(previous);
       for (const key of keys) next.add(key);
@@ -1185,15 +1281,33 @@ export function App() {
     });
   };
 
-  // Prune expired New marks as the clock ticks, so a row's New treatment lasts
-  // a full 8 s without a per-row timer and never outlives its window.
   createEffect(() => {
     void now(); // re-run once a second as the clock ticks
+    freshKeys();
     const deadline = Date.now();
+    let expiredLinks = false;
+    for (const [key, at] of newPairs) {
+      if (deadline - at < 120_000) continue;
+      newPairs.delete(key);
+      expiredLinks = true;
+    }
+    if (expiredLinks) setRelationVersion((version) => version + 1);
+    const viewportTop = scrollTop();
+    const viewportBottom = viewportTop + (scrollElement?.clientHeight ?? 0);
+    for (const virtualRow of virtualizer.getVirtualItems()) {
+      if (virtualRow.end <= viewportTop || virtualRow.start >= viewportBottom) continue;
+      const display = displayRows()[virtualRow.index];
+      if (!display || display.kind !== "article") continue;
+      const key = display.item.key;
+      if (!newExpiry.has(key) || seenArrivalKeys.has(key)) continue;
+      seenArrivalKeys.add(key);
+      newExpiry.set(key, deadline + NEW_TREATMENT_MS);
+    }
     const expired: string[] = [];
     for (const [key, at] of newExpiry) {
       if (at <= deadline) {
         newExpiry.delete(key);
+        seenArrivalKeys.delete(key);
         expired.push(key);
       }
     }
@@ -1207,7 +1321,9 @@ export function App() {
   });
 
   const flushWire = (): void => {
-    if (paused() || pendingWire.length === 0) return;
+    if (paused()) return;
+    setPendingLinks(0);
+    if (pendingWire.length === 0) return;
     const batch = pendingWire.splice(0);
     setWireRows((previous) => {
       // Live arrivals ahead of history, newest receipt first; history stays
@@ -1218,7 +1334,8 @@ export function App() {
       // Cap the visible ring only; recent identity is separate and untouched.
       return all.slice(0, 1000);
     });
-    markNew(batch.filter((item) => !item.hydrated).map((item) => item.key));
+    markNew(batch.filter((item) => !item.hydrated));
+    setPendingLinks(0);
     setPendingNew(0);
     setWireOverflow(false);
   };
@@ -1372,7 +1489,7 @@ export function App() {
     // the shareable state actually changed.
     if (href === lastHashHref) return;
     lastHashHref = href;
-    history.replaceState(null, "", href);
+    history.replaceState(history.state, "", href);
   };
 
   const scheduleHash = (): void => {
@@ -1740,6 +1857,7 @@ export function App() {
 
   const rowEnter = (storyId: string): void => {
     if (!storyId) return;
+    setArrivalHover(storyId);
     if (hoverTimer !== null) clearTimeout(hoverTimer);
     hoverTimer = setTimeout(() => {
       hoverTimer = null;
@@ -1748,6 +1866,7 @@ export function App() {
   };
 
   const rowLeave = (): void => {
+    setArrivalHover(null);
     if (hoverTimer !== null) clearTimeout(hoverTimer);
     hoverTimer = null;
   };
@@ -1765,11 +1884,27 @@ export function App() {
       case "status":
         applyStatus(message);
         break;
-      case "init":
+      case "init": {
+        relations.clear();
+        relationSlots.clear();
+        const idsBySlot = new Map(message.summaries.map((entry) => [entry.index, entry.story.id]));
+        for (const link of message.relations ?? []) {
+          const key = pairKey(link);
+          seenPairs.add(key);
+          relations.set(key, link);
+        }
+        for (let index = 0; index < message.init.linkCount; index++) {
+          const first = idsBySlot.get(message.init.links.a[index]!);
+          const second = idsBySlot.get(message.init.links.b[index]!);
+          if (first && second) relationSlots.set(index, JSON.stringify([first, second].sort()));
+        }
+        setPendingLinks(0);
+        setRelationVersion((version) => version + 1);
         // Recent identity persists across a same-session reconnect: replayed
         // known ids must not become New again. Only the display is cleared.
         pendingWire.length = 0;
         newExpiry.clear();
+        seenArrivalKeys.clear();
         setFreshKeys(new Set<string>());
         setWireRows([]);
         setPendingNew(0);
@@ -1781,7 +1916,26 @@ export function App() {
         liveGlobe?.setInit(message);
         if (message.recentWire.length) enqueueWire(message.recentWire, true);
         break;
+      }
       case "patch":
+        for (const op of message.links) {
+          if (op.op === "remove") {
+            const key = relationSlots.get(op.index);
+            if (key) relations.delete(key);
+            relationSlots.delete(op.index);
+          } else if (op.relation) {
+            const key = pairKey(op.relation);
+            if (!seenPairs.has(key)) {
+              seenPairs.add(key);
+              newPairs.set(key, Date.now());
+              op.arrival = !op.relation.unverified && op.type < 2;
+              if (paused()) setPendingLinks((count) => count + 1);
+            }
+            relations.set(key, op.relation);
+            relationSlots.set(op.index, key);
+          }
+        }
+        if (message.links.length) setRelationVersion((version) => version + 1);
         setWireArrivals(message.wireArrivals ?? []);
         workerBounds = message.bounds;
         setLastSeq(message.seq);
@@ -1806,6 +1960,7 @@ export function App() {
         // Recent identity persists through resync too; only the display clears.
         pendingWire.length = 0;
         newExpiry.clear();
+        seenArrivalKeys.clear();
         setFreshKeys(new Set<string>());
         setWireRows([]);
         setPendingNew(0);
@@ -1868,6 +2023,7 @@ export function App() {
       const { LiveGlobe } = await import("./globe/runtime");
       if (disposed) return;
       liveGlobe = new LiveGlobe(mapContainer, {
+        onArrivalHover: setArrivalHover,
         onState: setGlobe,
         onFocus: createFocusHandler<FocusDetails>(setFocus, (details) => {
           if (details) {
@@ -1949,6 +2105,7 @@ export function App() {
       worker.postMessage({ type: "prompts", prompts: prompts() });
       worker.postMessage({
         type: "start",
+        since,
         mode:
           initialQuery.get("perf") === "1"
             ? "perf"
@@ -2923,6 +3080,7 @@ export function App() {
             >
               {pausedByUser() ? "Resume" : "Pause"}
             </button>
+            <StartFresh />
           </div>
           <p class="feed-state">
             {paused() ? "List held · globe keeps updating" : "Latest articles"} ·{" "}
@@ -2932,9 +3090,9 @@ export function App() {
             <button class="paused-pill" onClick={backToLatest}>
               <span>
                 {wireOverflow()
-                  ? "1000+ new articles"
-                  : pendingNew() > 0
-                    ? `${pendingNew()} new article${pendingNew() === 1 ? "" : "s"}`
+                  ? `1000+ arrivals · retained: ${pendingSummary()}`
+                  : pendingNew() > 0 || pendingLinks() > 0
+                    ? pendingSummary()
                     : "List held"}
               </span>
               <b>Back to latest</b>
@@ -2981,6 +3139,10 @@ export function App() {
                       }}
                       class={`wr ${
                         display()?.kind === "article" &&
+                        freshKeys().has(display()!.item.key) &&
+                        arrivalHover() === display()!.item.row.storyId ? "arrival-hover" : ""
+                      } ${
+                        display()?.kind === "article" &&
                         selectedArticle() ===
                           (display() as { kind: "article"; item: WireItem }).item.key
                           ? "sel"
@@ -3024,6 +3186,7 @@ export function App() {
                         const place = wirePlace(row, story?.place);
                         const provenance = wireMetadataProvenance(row);
                         const isNew = freshKeys().has(item.item.key);
+                        const relation = () => relationContext(row.storyId, item.item.receivedAt);
                         const timestamp = Number(row.at) * 1000;
                         const observed = !(timestamp > 0 && timestamp <= item.item.receivedAt);
                         // Recent `at` can also be a server fetch-time fallback. Only
@@ -3055,7 +3218,7 @@ export function App() {
                             <button class="wr-select" onClick={() => selectArticle(item.item)}>
                               <span class="headline-line">
                                 <Show when={isNew}>
-                                  <span class="new-badge">New</span>
+                                  <span class="new-badge">{arrivalKind(item.item)}</span>
                                 </Show>
                                 <Show when={archive}>
                                   <span class="pill pill--muted wr-archive">Archive</span>{" "}
@@ -3068,6 +3231,31 @@ export function App() {
                                 <span class="title">{row.title || "Untitled article"}</span>
                               </span>
                             </button>
+                            <Show when={isNew && (story?.title || relation())}>
+                              <div class="article-meta">
+                                <Show when={relation()?.fresh}>
+                                  <span class="new-badge">New link</span>
+                                </Show>
+                                {relation()?.text ??
+                                  `Joins ${story?.title} · ${story?.sourceCount} sources`}
+                              </div>
+                            </Show>
+                            <Show when={item.folded}>
+                              <button
+                                class="wr-coverage"
+                                onClick={() =>
+                                  setExpandedCoverage((previous) => {
+                                    const next = new Set(previous);
+                                    if (next.has(item.key)) next.delete(item.key);
+                                    else next.add(item.key);
+                                    return next;
+                                  })
+                                }
+                              >
+                                {expandedCoverage().has(item.key) ? "Hide" : "Show"} {item.folded}{" "}
+                                more sources
+                              </button>
+                            </Show>
                             <div class="article-meta">
                               <span class="ws" title={wireSourceName(row)}>
                                 {wireSourceName(row)}

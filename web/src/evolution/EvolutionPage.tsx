@@ -1,4 +1,5 @@
 import { StatePanel } from "../ui/state-panel";
+import { HistoryStart } from "../ui/start-fresh";
 import { displaySourceName } from "../live/source-names";
 import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
@@ -663,6 +664,7 @@ export function EvolutionPage() {
         <section class="activity-intro" aria-labelledby="evolution-title">
           <div>
             <p class="cap">Story evolution</p>
+            <HistoryStart />
             <h1 id="evolution-title">{latestRevision()?.title || "How this story evolved"}</h1>
             <Show when={latestRevision()}>{(latest) => (
               <div class="evolution-facts evolution-header-facts">

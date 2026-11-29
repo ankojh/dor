@@ -58,9 +58,14 @@ function range(map: Map<number, number>): MatchBytes {
 }
 
 export class LiveState {
+  since = 0;
+  private excludedStories = new Set<string>();
   readonly epochMs: number;
   readonly stories = new Map<string, Story>();
   readonly links = new Map<string, Link>();
+  private semanticStories = new Map<string, Story>();
+  private removedStories = new Set<string>();
+  private semanticRelations = new Map<string, NonNullable<WorkerPatch["relationChanges"]>[number]>();
   readonly wire = new Map<string, WireRow>();
   private readonly arrivals = new WireArrivals();
   private storySlots = new Map<string, number>();
@@ -109,8 +114,22 @@ export class LiveState {
   }
 
   snapshot(stories: Story[], links: Link[], recentWire: WireRow[], seq: number): WorkerInit {
+    this.excludedStories = new Set(
+      stories.filter((story) => Number(story.firstSeen) < this.since).map((story) => story.id),
+    );
+    stories = stories.filter((story) => !this.excludedStories.has(story.id));
+    links = links.filter(
+      (link) => !this.excludedStories.has(link.a) && !this.excludedStories.has(link.b),
+    );
+    recentWire =
+      Date.now() < this.since * 1000
+        ? []
+        : recentWire.filter((row) => !this.excludedStories.has(row.storyId));
     this.stories.clear();
     this.links.clear();
+    this.semanticStories.clear();
+    this.removedStories.clear();
+    this.semanticRelations.clear();
     this.wire.clear();
     this.dirtyStories.clear();
     this.dirtyGraphStories.clear();
@@ -157,6 +176,8 @@ export class LiveState {
       init: structuredClone(this.init),
       summaries: structuredClone(this.entries),
       recentWire: [...this.wire.values()],
+      relations: [...this.links.values()],
+      storyMetadata: [...this.stories.values()],
       match: this.matchSummary(),
     };
   }
@@ -210,6 +231,7 @@ export class LiveState {
         break;
       case "wire": {
         const next = delta.body.value;
+        if (Date.now() < this.since * 1000 || this.excludedStories.has(next.storyId)) break;
         if (Number(next.at) < 0) {
           // Suppression tombstone: publish the removal to the UI without
           // counting it as a new arrival or spawning a globe ripple.
@@ -379,8 +401,15 @@ export class LiveState {
   }
 
   private upsertStory(story: Story): void {
+    if (Number(story.firstSeen) < this.since) {
+      this.excludedStories.add(story.id);
+      this.removeStory(story.id);
+      return;
+    }
     const wasKnown = this.stories.has(story.id);
     this.stories.set(story.id, story);
+    this.semanticStories.set(story.id, story);
+    this.removedStories.delete(story.id);
     if (!wasKnown)
       for (const [key, row] of this.pendingMatches)
         if (row.storyId === story.id) {
@@ -496,7 +525,11 @@ export class LiveState {
   }
 
   private removeStory(id: string): void {
-    this.stories.delete(id);
+    // Only announce removal of a story the page could have seen; a story
+    // excluded by the start-fresh cutoff was never sent.
+    if (this.stories.delete(id)) this.removedStories.add(id);
+    this.semanticStories.delete(id);
+    for (const [key, link] of this.links) if (link.a === id || link.b === id) this.removeLink(key);
     this.promptMatches.delete(id);
     this.retainedMatches.delete(id);
     for (const [key, pending] of this.pendingArrivals)
@@ -517,7 +550,7 @@ export class LiveState {
         this.rippleUpdates.set(slot.slot, this.ripples.remove(slot.slot));
         this.markerOwners.delete(slot.slot);
       }
-    for (const [key, link] of this.links) if (link.a === id || link.b === id) this.removeLink(key);
+    for (const [key, link] of this.links) if (link.a === id || link.b === id) this.removeLinkSlot(key);
     const old = this.entries[index]!;
     this.storyOps.set(index, {
       op: "remove",
@@ -543,6 +576,7 @@ export class LiveState {
   private upsertLink(link: Link, moved = false): void {
     const key = linkKey(link.a, link.b);
     this.links.set(key, link);
+    if (!moved) this.semanticRelations.set(key, { op: "upsert", a: link.a, b: link.b, relation: link });
     const a = this.storySlots.get(link.a),
       b = this.storySlots.get(link.b);
     if (a === undefined || b === undefined || a === b) return;
@@ -571,6 +605,7 @@ export class LiveState {
     const distanceKm = arcs ? arcs.length[0]! / 1000 : (l.distanceKm?.[index] ?? 0);
     this.linkOps.set(index, {
       op: "add",
+      relation: link,
       reset: isNew || previous?.reset === true,
       index,
       a,
@@ -594,7 +629,12 @@ export class LiveState {
     if (l.unverified) l.unverified[index] = link.unverified ? 1 : 0;
   }
   private removeLink(key: string): void {
+    const relation = this.links.get(key);
+    if (relation) this.semanticRelations.set(key, { op: "remove", a: relation.a, b: relation.b });
     this.links.delete(key);
+    this.removeLinkSlot(key);
+  }
+  private removeLinkSlot(key: string): void {
     const index = this.linkSlots.get(key);
     if (index === undefined) return;
     const l = this.init.links;
@@ -837,6 +877,7 @@ export class LiveState {
       !this.linkDims.size &&
       !this.alerts.length &&
       !this.rippleUpdates.size
+      && !this.semanticStories.size && !this.removedStories.size && !this.semanticRelations.size
     )
       return null;
     this.refreshMatches();
@@ -867,6 +908,9 @@ export class LiveState {
     }
     const patch: WorkerPatch = {
       type: "patch",
+      storyMetadata: [...this.semanticStories.values()],
+      removedStoryIds: [...this.removedStories],
+      relationChanges: [...this.semanticRelations.values()],
       seq: this.seq,
       storyCapacity: this.init.storyCapacity,
       linkCapacity: this.init.linkCapacity,
@@ -897,6 +941,9 @@ export class LiveState {
     this.linkOps.clear();
     this.dirtyWire.clear();
     this.rippleUpdates.clear();
+    this.semanticStories.clear();
+    this.removedStories.clear();
+    this.semanticRelations.clear();
     this.alerts = [];
     this.storyDims.clear();
     this.linkDims.clear();

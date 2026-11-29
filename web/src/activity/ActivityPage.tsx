@@ -1,4 +1,5 @@
 import { StatePanel } from "../ui/state-panel";
+import { HistoryStart } from "../ui/start-fresh";
 import { AppHeader } from "../ui/app-header";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
@@ -847,6 +848,7 @@ export function ActivityPage() {
         <section class="activity-intro" aria-labelledby="activity-title">
           <div>
             <h1 id="activity-title">Processing</h1>
+            <HistoryStart />
             <p class="activity-lede">What Dor did with each report, as it happened.</p>
           </div>
           <div class="activity-controls">

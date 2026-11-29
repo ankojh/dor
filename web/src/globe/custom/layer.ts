@@ -119,6 +119,13 @@ const COMMON_UNIFORMS = [
  * matrix at street zoom.
  */
 export class CustomGlobeLayer implements CustomLayerInterface {
+  private arrivalPulses = new Map<number, number>();
+  private hoveredArrival = -1;
+
+  setArrivalHover(index: number): void {
+    this.hoveredArrival = index;
+    this.map?.triggerRepaint();
+  }
   readonly id = "dor-custom-globe";
   readonly type = "custom" as const;
   readonly renderingMode = "2d" as const;
@@ -245,11 +252,13 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       "uArcFocusTex",
       "uArcDirTex",
       "uLinkColors[0]",
+      "uArrivalPulses[0]",
     ]);
     this.rippleProgram = createProgram(gl, vertex(RIPPLE_VERT), RIPPLE_FRAG, "ripples", [
       ...COMMON_UNIFORMS,
       "uCategoryColors[0]",
       "uFocusTex",
+      "uArrivalHover",
     ]);
     this.tetherProgram = createProgram(gl, vertex(TETHER_VERT), TETHER_FRAG, "tethers", [
       ...COMMON_UNIFORMS,
@@ -315,6 +324,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   }
 
   setInit(init: FakeInit): void {
+    this.arrivalPulses.clear();
     // Retain the init even while the context is lost so onAdd can rebuild the
     // GPU data when MapLibre hands us the restored context.
     this.init = init;
@@ -529,6 +539,10 @@ export class CustomGlobeLayer implements CustomLayerInterface {
 
   /** Runtime structural changes, applied to geometry, textures and pools. */
   applyLinkOp(op: LinkPatch): void {
+    if (op.op === "remove" || op.reset) this.arrivalPulses.delete(op.index);
+    if (this.linesVisible && op.arrival && !op.unverified && op.type < 2) {
+      this.arrivalPulses.set(op.index, -1);
+    }
     this.data?.applyLinkOp(op);
   }
 
@@ -565,6 +579,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
 
   setLinesVisible(visible: boolean): void {
     this.linesVisible = visible;
+    if (!visible) this.arrivalPulses.clear();
     this.map?.triggerRepaint();
   }
 
@@ -773,6 +788,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       gl.bindTexture(gl.TEXTURE_2D, data.focusTex);
       const focusLocation = this.rippleProgram.uniforms.get("uFocusTex");
       if (focusLocation) gl.uniform1i(focusLocation, 0);
+      const hoverLocation = this.rippleProgram.uniforms.get("uArrivalHover");
+      if (hoverLocation) gl.uniform1f(hoverLocation, this.hoveredArrival);
       gl.bindVertexArray(data.rippleMesh.vao);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, data.rippleMesh.instanceCount);
     }
@@ -800,6 +817,11 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, data.ringMesh.instanceCount);
     }
 
+    for (const [index, spawnedAt] of this.arrivalPulses) {
+      if (!this.linesVisible || (spawnedAt >= 0 && state.time - spawnedAt > 2)) {
+        this.arrivalPulses.delete(index);
+      }
+    }
     if (this.linesVisible && this.arcProgram) {
       gl.useProgram(this.arcProgram.program);
       this.applyCommon(gl, this.arcProgram);
@@ -813,6 +835,22 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       if (dirLocation) gl.uniform1i(dirLocation, 1);
       const linkColorLocation = this.arcProgram.uniforms.get("uLinkColors[0]");
       if (linkColorLocation) gl.uniform3fv(linkColorLocation, this.linkColors);
+      const pulses = new Float32Array(128).fill(-1);
+      let pulseIndex = 0;
+      for (const [index, pendingAt] of this.arrivalPulses) {
+        if (pendingAt >= 0 && state.time - pendingAt > 2) {
+          this.arrivalPulses.delete(index);
+          continue;
+        }
+        if (pulseIndex >= 64) break;
+        const spawnedAt = pendingAt < 0 ? state.time : pendingAt;
+        this.arrivalPulses.set(index, spawnedAt);
+        pulses[pulseIndex * 2] = index;
+        pulses[pulseIndex * 2 + 1] = spawnedAt;
+        pulseIndex++;
+      }
+      const pulseLocation = this.arcProgram.uniforms.get("uArrivalPulses[0]");
+      if (pulseLocation) gl.uniform2fv(pulseLocation, pulses);
       gl.bindVertexArray(data.arcMesh.vao);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.arcMesh.instanceCount);
     }
@@ -834,6 +872,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     }
 
     gl.bindVertexArray(null);
+    if (this.linesVisible && this.arrivalPulses.size > 0 && !this.reducedMotion?.matches) this.map.triggerRepaint();
     // Only the bounded GPU slots need animation frames. Halos remain static
     // after the pulse; worker expiry clears them even on a quiet stream.
     if (this.timeOverride === null && !this.reducedMotion?.matches && this.init?.ripples.spawnAt.some((at, i) =>

@@ -394,3 +394,13 @@ Operational notes for this profile:
 Migration `0010_link_generation` adds the durable SQL fence for relation links and removals. Apply it before admitting writes from the new binary; normal startup runs migrations before constructing the DB writer. Stop and drain all old relation/DB writers before starting the new writer fleet. Old binaries bypass the generation fence, so a mixed old/new writer rollout does not provide the ordering guarantee.
 
 For rollback, stop and drain the new writer fleet first. Returning to an old binary also removes the generation-ordering guarantee; retain the migration and its removal records until rollback and recovery requirements have been assessed. Code changes and test evidence do not authorize a live migration, service restart or deployment.
+
+## Start fresh
+
+The Latest news header has a Start fresh action with a second, explicit in-page confirmation. It permanently deletes stored news, stories, links, alert hits, processing activity and story history for every viewer. Source configuration, saved alerts, mutes, push subscriptions, session identity, budgets, spend and fetch deduplication survive. The 48-hour seen-URL TTL remains unchanged; a URL may be discovered again after that normal TTL expires.
+
+This control is supported only with embedded NATS and `--agents=all`, with Postgres available and recording mode disabled. Split-process and external-NATS deployments refuse the action. The action uses the existing same-origin ops session, `X-Dor-Ops-Token` and control rate limiter; the token stays in request memory.
+
+The process records a pending reset journal in the publisher KV before stopping. It gracefully stops agents, gateway, background text/matcher work, SQL writer and activity recorder, closes the bus, then opens only NATS and Postgres to clear news. Stream and consumer definitions, SQL schema/partitions, publication sequence identity and maintenance records remain. An empty publication checkpoint/snapshot and an advancing gateway floor force reconnecting clients to replace old data. Normal startup resumes only after the reset journal is done. If cleanup fails, startup fails with the journal retained; restart the binary to retry cleanup before agents start.
+
+Clients reconnect, reload their projections, and carry the reset cutoff as `?since=<unix seconds>`. Clearing that parameter only removes the display filter; it cannot restore deleted data. Processing and Story evolution receive the durable cutoff in `X-Dor-Reset-At` and display the history start time.

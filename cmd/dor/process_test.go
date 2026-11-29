@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ankojh/dor/internal/bus"
+	"github.com/ankojh/dor/internal/newsreset"
 )
 
 // The test binary re-executes itself as `dor run` so the real signal handling
@@ -294,5 +298,46 @@ func TestGatewayOnlyProcessStartsWithoutPublisher(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("gateway-only process did not stop after signal")
+	}
+}
+
+func TestPendingNewsResetBootRefusesToStartWithoutPostgres(t *testing.T) {
+	natsStore := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	b, err := bus.Connect(ctx, bus.Options{ListenAddr: "127.0.0.1:0", StoreDir: natsStore})
+	if err != nil {
+		t.Fatalf("connect isolated bus to seed pending reset: %v", err)
+	}
+	journal := newsreset.Journal{ID: "pending-reset-test", Cutoff: 1_800_000_000, State: "pending"}
+	data, err := json.Marshal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := b.KV(ctx, bus.KVBucketPublisher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.Put(ctx, newsreset.Key, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("close seed bus: %v", err)
+	}
+
+	cmd, lines, stderr := spawnDor(t,
+		"--nats-listen", "127.0.0.1:0", "--nats-store", natsStore,
+		"--admin-addr", "", "--agents", "all", "--db-url", "off",
+	)
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("pending reset boot without Postgres unexpectedly succeeded")
+	}
+	if !strings.Contains(stderr.String(), "pending news reset requires Postgres") {
+		t.Fatalf("stderr = %q, want pending reset Postgres gate", stderr.String())
+	}
+	for record := range lines {
+		if record["msg"] == "dor running" {
+			t.Fatal("process started agents/services despite an unresumable pending reset")
+		}
 	}
 }

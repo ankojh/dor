@@ -447,6 +447,7 @@ const commandScope = globalThis as unknown as {
 commandScope.onmessage = (event) => {
   const command = event.data;
   if (command?.type === "start") {
+    state.since = command.since ?? 0;
     void start(command.mode);
   } else if (command?.type === "refresh") {
     refreshFromGateway();

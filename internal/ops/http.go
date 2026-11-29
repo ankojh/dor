@@ -22,6 +22,7 @@ import (
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/fetch"
 	"github.com/ankojh/dor/internal/httpguard"
+	"github.com/ankojh/dor/internal/newsreset"
 )
 
 //go:embed ops.html
@@ -48,6 +49,7 @@ type GatewayInfo struct {
 // report queue. Bus may be nil: the page then states that source health and
 // report capture are unavailable instead of inventing values.
 type HTTP struct {
+	NewsReset  func(context.Context) (any, error)
 	Bus        *bus.Bus
 	Supervisor *Supervisor
 	Gateway    func() GatewayInfo
@@ -99,12 +101,13 @@ func (h *HTTP) Mount(mux *http.ServeMux) {
 }
 
 type opsResponse struct {
-	GeneratedAt           string         `json:"generated_at"`
-	Gateway               GatewayInfo    `json:"gateway"`
-	Supervisor            *Snapshot      `json:"supervisor,omitempty"`
-	SupervisorUnavailable string         `json:"supervisor_unavailable,omitempty"`
-	Sources               SourcesView    `json:"sources"`
-	WrongLinks            WrongLinksView `json:"wrong_links"`
+	NewsReset             newsreset.Journal `json:"news_reset"`
+	GeneratedAt           string            `json:"generated_at"`
+	Gateway               GatewayInfo       `json:"gateway"`
+	Supervisor            *Snapshot         `json:"supervisor,omitempty"`
+	SupervisorUnavailable string            `json:"supervisor_unavailable,omitempty"`
+	Sources               SourcesView       `json:"sources"`
+	WrongLinks            WrongLinksView    `json:"wrong_links"`
 }
 
 func (h *HTTP) handlePage(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +195,14 @@ func (h *HTTP) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		Sources:     h.loadSources(ctx),
 		WrongLinks:  h.loadReports(ctx),
 	}
+	if h.Bus != nil {
+		journal, err := newsreset.Read(ctx, h.Bus)
+		if err != nil {
+			http.Error(w, "news reset status unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		resp.NewsReset = journal
+	}
 	if h.Gateway != nil {
 		resp.Gateway = h.Gateway()
 	}
@@ -221,11 +232,6 @@ func (h *HTTP) handleControl(w http.ResponseWriter, r *http.Request) {
 		httpguard.Deny(w, http.StatusForbidden, "missing or invalid ops session; reload /ops")
 		return
 	}
-	if h.Supervisor == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "supervisor is not running in this process"})
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -241,6 +247,25 @@ func (h *HTTP) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	if req.Action == "news.reset" {
+		if h.NewsReset == nil {
+			writeResetError(w, "Start fresh is only available when Dor runs as a single process")
+			return
+		}
+		journal, err := h.NewsReset(ctx)
+		if err != nil {
+			writeResetError(w, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "news_reset": journal})
+		return
+	}
+	if h.Supervisor == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "supervisor is not running in this process"})
+		return
+	}
 	msg, err := h.Supervisor.Control(ctx, req.Action, req.Agent, req.Value)
 	if err != nil {
 		w.WriteHeader(http.StatusConflict)
@@ -248,6 +273,11 @@ func (h *HTTP) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": msg})
+}
+
+func writeResetError(w http.ResponseWriter, message string) {
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": message})
 }
 
 // WrongLinkReport is one operator report waiting for labelling. It never

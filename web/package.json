@@ -13,6 +13,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "smoke:globe": "tsx smoke/globe-startup.ts",
     "perf:spike": "pnpm build && tsx perf/spike.perf.ts"
   },
   "dependencies": {

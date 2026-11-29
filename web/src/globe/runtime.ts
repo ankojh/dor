@@ -20,7 +20,8 @@ import {
   type LiveStory,
   type StorySummary,
 } from "./live-data";
-import { greatCirclePoint } from "./mercator";
+import { greatCirclePoint, mercatorToLngLat } from "./mercator";
+import { RIPPLE_LIFETIME_SECONDS } from "./ripples";
 import { categoryColor, linkColor } from "./encoding";
 import { shouldIgnoreGlobeKeys } from "../keyboard";
 import { buildLabelsOnlyStyle } from "./style/dor-labels";
@@ -132,6 +133,7 @@ export type GlobeState = {
 };
 
 type RuntimeOptions = {
+  onArrivalHover?: (storyId: string | null) => void;
   onState?: (state: GlobeState) => void;
   onFocus?: (focus: FocusDetails | null) => void;
   onLinkClick?: (link: LinkInfo) => void;
@@ -1254,18 +1256,50 @@ export class LiveGlobe {
   }
 
   private readonly onMouseLeave = (): void => {
+    this.options.onArrivalHover?.(null);
     if (this.hoverRaf !== null) cancelAnimationFrame(this.hoverRaf);
     this.hoverRaf = null;
     this.clearHoverLabel();
   };
 
   private readonly onMouseMove = (event: MapMouseEvent): void => {
-    if (!this.focused || !this.linesVisible) return;
     if (this.hoverRaf !== null) cancelAnimationFrame(this.hoverRaf);
     const point = event.point;
     this.hoverRaf = requestAnimationFrame(() => {
       this.hoverRaf = null;
-      if (!this.focused || !this.linesVisible || this.contextLost) return;
+      if (this.contextLost) return;
+      let hovered: string | null = null;
+      let nearest = 24;
+      const init = this.data?.init;
+      if (init) {
+        const ageNow = (Date.now() - init.epochMs) / 1000;
+        const center = this.map.getCenter();
+        for (let slot = 0; slot < init.rippleCapacity; slot++) {
+          const ripple = init.ripples;
+          const index = ripple.storyIndex[slot]!;
+          const age = ageNow - ripple.spawnAt[slot]!;
+          if (
+            index < 0 ||
+            ripple.intensity[slot]! <= 0 ||
+            age < 0 ||
+            age >= RIPPLE_LIFETIME_SECONDS
+          )
+            continue;
+          const [lng, lat] = mercatorToLngLat(
+            ripple.mercHi[slot * 2]! + ripple.mercLo[slot * 2]!,
+            ripple.mercHi[slot * 2 + 1]! + ripple.mercLo[slot * 2 + 1]!,
+          );
+          if (!frontHemisphere(lng, lat, center.lng, center.lat)) continue;
+          const projected = this.map.project([lng, lat]);
+          const distance = Math.hypot(projected.x - point.x, projected.y - point.y);
+          if (distance < nearest) {
+            nearest = distance;
+            hovered = this.data?.stories[index]?.story.id ?? null;
+          }
+        }
+      }
+      this.options.onArrivalHover?.(hovered);
+      if (!this.focused || !this.linesVisible) return;
       const indices = this.focused.hud.links.map((link) => link.index).sort((a, b) => a - b);
       const index = this.layer.hoverFocusedArc(indices, point.x, point.y);
       if (index !== this.hoverLink) this.updateHoverLabel(index);
@@ -1670,6 +1704,10 @@ export class LiveGlobe {
       if (index !== undefined) this.applyFocus(index, false);
     }
     this.emit();
+  }
+
+  setArrivalHover(storyId: string | null): void {
+    this.layer.setArrivalHover(storyId ? (this.data?.storyById.get(storyId) ?? -1) : -1);
   }
 
   setLinesVisible(visible: boolean): void {

@@ -514,6 +514,66 @@ func TestRSSColdStartCutoff(t *testing.T) {
 	}
 }
 
+func TestRSSRePollAfterFreshProcessKeepsDurableSeenItemSuppressed(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/robots.txt" {
+			_, _ = w.Write([]byte("User-agent: *\nAllow: /\n"))
+			return
+		}
+		_, _ = w.Write([]byte(rssDoc(srv.URL + "/news/reset-story")))
+	}))
+	defer srv.Close()
+
+	source := sources.Source{ID: "reset-rss", Kind: sources.KindRSS, URL: srv.URL + "/feed", Lang: "en", Enabled: true, TermsOK: true}
+	firstRuntime := newTestRuntime(t, b, func() time.Time { return now }, 2*time.Second)
+	firstSeen := newSeenSet(100, 48*time.Hour)
+	first := firstRuntime.fetchFeedOnce(
+		context.Background(), testEmitter(t, firstRuntime), make(chan struct{}, 1),
+		source, &fetch.Conditional{}, firstSeen, now,
+	)
+	if first.err != nil || first.items != 1 {
+		t.Fatalf("initial fetch = %+v, want one published story", first)
+	}
+	waitSubjectMsgs(t, b, bus.SubjectArticleRaw, 1)
+	rawID := RawArticleID("rss", srv.URL+"/news/reset-story")
+	if !firstRuntime.seenKV.Has(context.Background(), rawID) {
+		t.Fatal("successful publish was not recorded in the durable seen bucket")
+	}
+
+	// A Start fresh run purges retained stream rows but deliberately keeps the
+	// durable seen bucket. Rebuilding the runtime and LRU models a normal reboot.
+	ingest, err := b.StreamNamed(context.Background(), bus.StreamIngest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ingest.Purge(context.Background()); err != nil {
+		t.Fatalf("purge scratch ingest stream: %v", err)
+	}
+	secondRuntime := newTestRuntime(t, b, func() time.Time { return now }, 2*time.Second)
+	secondSeen := newSeenSet(100, 48*time.Hour)
+	second := secondRuntime.fetchFeedOnce(
+		context.Background(), testEmitter(t, secondRuntime), make(chan struct{}, 1),
+		source, &fetch.Conditional{}, secondSeen, now,
+	)
+	if second.err != nil || second.items != 0 {
+		t.Fatalf("post-reset re-poll = %+v, want the durable seen item suppressed", second)
+	}
+	if secondSeen.Len() != 1 || !secondSeen.Has(srv.URL+"/news/reset-story", now) {
+		t.Fatal("re-poll should also seed the fresh in-memory seen set")
+	}
+	info, err := ingest.Info(context.Background(), jetstream.WithSubjectFilter(bus.SubjectArticleRaw))
+	if err != nil {
+		t.Fatalf("inspect ingest stream after re-poll: %v", err)
+	}
+	if got := info.State.Subjects[bus.SubjectArticleRaw]; got != 0 {
+		t.Fatalf("fresh process republished %d raw rows after reset", got)
+	}
+}
+
 func TestProduceRSSConfigErrors(t *testing.T) {
 	b := testBus(t, t.TempDir())
 	defer b.Close()

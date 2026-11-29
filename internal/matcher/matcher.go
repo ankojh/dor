@@ -38,6 +38,10 @@ type Decider interface {
 
 // Service owns the shared prompt evaluation cache.
 type Service struct {
+	background context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	closed     bool
 	bus        *bus.Bus
 	log        *slog.Logger
 	decider    Decider
@@ -108,6 +112,7 @@ type WindowResult struct {
 
 // New builds the matcher service.
 func New(b *bus.Bus, log *slog.Logger, decider Decider, embedder *embed.Client, alerts *alert.Store, thresholds config.Thresholds) *Service {
+	background, cancel := context.WithCancel(context.Background())
 	if log == nil {
 		log = slog.Default()
 	}
@@ -115,6 +120,8 @@ func New(b *bus.Bus, log *slog.Logger, decider Decider, embedder *embed.Client, 
 		thresholds = config.DefaultThresholds()
 	}
 	return &Service{
+		background: background,
+		cancel:     cancel,
 		bus:        b,
 		log:        log,
 		decider:    decider,
@@ -562,7 +569,7 @@ func (s *Service) PublishScores(ctx context.Context, articleID string, scores ma
 // still remembers.
 func (s *Service) backfill(ctx context.Context) {
 	s.mu.Lock()
-	if len(s.prompts) == 0 {
+	if s.closed || len(s.prompts) == 0 {
 		s.mu.Unlock()
 		return
 	}
@@ -576,9 +583,11 @@ func (s *Service) backfill(ctx context.Context) {
 		return
 	}
 	s.backfilling = true
+	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer s.wg.Done()
+		runCtx, cancel := context.WithTimeout(s.background, time.Minute)
 		defer cancel()
 		for {
 			passCtx, passCancel := context.WithCancel(runCtx)
@@ -601,6 +610,21 @@ func (s *Service) backfill(ctx context.Context) {
 			s.mu.Unlock()
 		}
 	}()
+}
+
+func (s *Service) Close(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.cancel()
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Service) backfillOnce(ctx context.Context) {

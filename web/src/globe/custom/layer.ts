@@ -153,6 +153,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   private data: GlobeGpuData | null = null;
   private init: FakeInit | null = null;
   private hasFocus = false;
+  private hoverLink = -1;
   private focusAt = 0;
   private floor = DEFAULT_STRENGTH_FLOOR;
   private linesVisible = true;
@@ -274,6 +275,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       "uArcDirTex",
       "uLinkColors[0]",
       "uArrivalPulses[0]",
+      "uHoverLink",
     ]);
     this.rippleProgram = createProgram(gl, vertex(RIPPLE_VERT), RIPPLE_FRAG, "ripples", [
       ...COMMON_UNIFORMS,
@@ -447,11 +449,31 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     return best ? { lng: best.lng, lat: best.lat, storyIndex: best.storyIndex } : null;
   }
 
+  setHoverLink(index: number | null): void {
+    const next = index === null ? -1 : index;
+    if (this.hoverLink === next) return;
+    this.hoverLink = next;
+    this.map?.triggerRepaint();
+  }
+
   /** Hover uses the last drawn projection and CPU mirrors; GPU readback stays click-only. */
   hoverFocusedArc(indices: readonly number[], x: number, y: number): number | null {
     if (!this.gl || !this.data || !this.linesVisible || !this.hasFocus || !this.frames)
       return null;
     return this.data.hitFocusedArc(indices, this.renderState, x, y, {
+      zoom: this.renderState.zoom,
+      time: this.renderState.time,
+      focusAt: this.focusAt,
+      hasFocus: this.hasFocus,
+      floor: this.floor,
+      dropThematic: this.quality >= 3,
+    });
+  }
+
+  /** CPU screen-space arc hover hit-test that works both at rest and when focused. */
+  hoverAnyArc(x: number, y: number): number | null {
+    if (!this.gl || !this.data || !this.linesVisible || !this.frames) return null;
+    return this.data.hitAnyArc(this.renderState, x, y, {
       zoom: this.renderState.zoom,
       time: this.renderState.time,
       focusAt: this.focusAt,
@@ -957,6 +979,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       }
       const pulseLocation = this.arcProgram.uniforms.get("uArrivalPulses[0]");
       if (pulseLocation) gl.uniform2fv(pulseLocation, pulses);
+      const hoverLocation = this.arcProgram.uniforms.get("uHoverLink");
+      if (hoverLocation) gl.uniform1f(hoverLocation, this.hoverLink);
       gl.bindVertexArray(data.arcMesh.vao);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.arcMesh.instanceCount);
     }

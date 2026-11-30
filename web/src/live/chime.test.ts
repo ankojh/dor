@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MIN_CHIME_GAP_MS, NewsChime } from "./chime";
+import { NewsChime, SONAR_STAGGER_S } from "./chime";
 
 class FakeParam {
   setValueAtTime = vi.fn();
@@ -51,36 +51,34 @@ describe("NewsChime", () => {
     }
   });
 
-  it("plays a two-note chime when unmuted and coalesces rapid bursts", () => {
+  it("plays one staggered submarine sonar beep for every arriving news item", () => {
     (globalThis as Record<string, unknown>).AudioContext = FakeAudioContext;
 
-    let clock = 10_000;
-    const chime = new NewsChime({ muted: false, now: () => clock });
-    expect(chime.play(1)).toBe(true);
+    const chime = new NewsChime({ muted: false });
+    // 10 news items arriving in the same moment -> 10 distinct staggered sonar pulses
+    for (let i = 0; i < 10; i++) {
+      expect(chime.play(i % 6)).toBe(true);
+    }
     const fakeCtx = createdContexts[0];
     expect(fakeCtx).toBeDefined();
-    // 2 notes × (fundamental + shimmer harmonic) = 4 oscillators
-    expect(fakeCtx!.oscillators.length).toBe(4);
+    // 10 pulses × 3 pure-sine voices (primary + sub-octave + soft echo) = 30 oscillators
+    expect(fakeCtx!.oscillators.length).toBe(30);
+    expect(fakeCtx!.oscillators.every((osc) => osc.type === "sine")).toBe(true);
 
-    // Inside burst-coalesce window: suppressed
-    clock += MIN_CHIME_GAP_MS - 10;
-    expect(chime.play(2)).toBe(false);
-    expect(fakeCtx!.oscillators.length).toBe(4);
-
-    // Past burst-coalesce window: plays again
-    clock += 20;
-    expect(chime.play(3)).toBe(true);
-    expect(fakeCtx!.oscillators.length).toBe(8);
+    // Each primary voice starts SONAR_STAGGER_S after the previous one
+    const firstStart = fakeCtx!.oscillators[0]!.start.mock.calls[0]![0] as number;
+    const secondStart = fakeCtx!.oscillators[3]!.start.mock.calls[0]![0] as number;
+    const tenthStart = fakeCtx!.oscillators[27]!.start.mock.calls[0]![0] as number;
+    expect(secondStart - firstStart).toBeCloseTo(SONAR_STAGGER_S, 4);
+    expect(tenthStart - firstStart).toBeCloseTo(SONAR_STAGGER_S * 9, 4);
   });
 
   it("stays silent when muted and resumes cleanly when unmuted", () => {
     (globalThis as Record<string, unknown>).AudioContext = FakeAudioContext;
-    let clock = 20_000;
-    const chime = new NewsChime({ muted: true, now: () => clock });
+    const chime = new NewsChime({ muted: true });
     expect(chime.play(0)).toBe(false);
     chime.setMuted(false);
     expect(chime.isMuted()).toBe(false);
-    clock += MIN_CHIME_GAP_MS;
     expect(chime.play(0)).toBe(true);
   });
 });

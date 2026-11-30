@@ -226,6 +226,9 @@ func (r *fetcherRuntime) fetchFeedOnce(ctx context.Context, out *Emitter, sem ch
 	}
 	att := feedAttempt{etag: resp.ETag, lastModified: resp.LastModified}
 	seen.Grow(len(parsed.Items))
+	if tag, ok := declaredLanguage(parsed.Lang); ok && tag != "en" {
+		return att
+	}
 	lang := parsed.Lang
 	if lang == "" {
 		lang = src.Lang
@@ -264,6 +267,10 @@ func (r *fetcherRuntime) fetchFeedOnce(ctx context.Context, out *Emitter, sem ch
 		}
 		if raw.Title == "" {
 			raw.Title = fetch.TitleFromURL(item.Link)
+		}
+		if !isEnglishArticle(raw.Lang, raw.Title, raw.Summary) {
+			seen.Add(item.Link, now)
+			continue
 		}
 		published, err := r.publishRaw(ctx, out, bus.SubjectArticleRaw, raw)
 		if err != nil {

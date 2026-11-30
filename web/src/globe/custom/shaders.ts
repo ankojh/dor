@@ -174,10 +174,10 @@ void main() {
   // turn the globe into a white ball.
   float lowZoom = 1.0 - smoothstep(2.5, 6.0, uZoom);
   float heat = story.y * uHeatOn;
-  alpha *= mix(1.0, 0.5 + 0.5 * smoothstep(0.2, 0.6, heat), lowZoom);
+  alpha *= mix(1.0, 0.72 + 0.28 * smoothstep(0.15, 0.55, heat), lowZoom);
   // Stories cool slowly; a brand-new story fades in over ~1.2 s.
   float storyAge = max(0.0, uTime - story.z);
-  alpha *= mix(0.55, 1.0, exp(-storyAge / 3600.0));
+  alpha *= mix(0.72, 1.0, exp(-storyAge / 3600.0));
   alpha *= mix(0.25, 1.0, smoothstep(0.0, 1.2, storyAge));
 
   vec4 clip = dorProject(aMercHi, aMercLo, 4.0);
@@ -240,11 +240,11 @@ void main() {
   }
 
   float alpha =
-    core * vAlpha * 0.92 +
-    white * vAlpha * 0.82 +
-    glow * 0.1 * vAlpha * (1.0 - uDropGlow) +
-    ring * 0.22 * vLive * vAlpha +
-    bracket * 0.9;
+    core * vAlpha * 0.98 +
+    white * vAlpha * 0.88 +
+    glow * 0.22 * vAlpha * (1.0 - uDropGlow) +
+    ring * 0.26 * vLive * vAlpha +
+    bracket * 0.92;
   if (alpha < 0.004) discard;
 
   vec3 color = mix(vColor, vec3(1.0), white * 0.9 + bracket * 0.9);
@@ -272,6 +272,7 @@ uniform sampler2D uArcDirTex;
 uniform vec3 uLinkColors[3];
 uniform vec2 uArrivalPulses[64];
 uniform float uReducedMotion;
+uniform float uHoverLink;
 
 out float vSidePx;
 out float vCorePx;
@@ -285,6 +286,7 @@ out float vArrivalAge;
 out float vDirection;
 out float vSeed;
 out float vFocused;
+out float vHovered;
 out vec3 vColor;
 
 void main() {
@@ -295,11 +297,17 @@ void main() {
   float alpha = dorArcVisibility(aArcLength, aType, focus);
   float second = step(2.5, state);
   float focused = step(0.5, state) * (1.0 - second);
-  // Make real links legible across partial (0.15–0.29), related (0.30–0.54)
-  // and strong (0.55+) tiers without turning into thick clutter.
-  float width = max(1.15, (DOR_ARC_WIDTH_MIN + DOR_ARC_WIDTH_SPAN * strength) * 1.15) *
-    mix(1.0, DOR_ARC_SECOND_WIDTH, second) *
-    mix(1.0, 1.25, focused);
+  // Keep visual focus on story points: dotted/thematic/partial arcs stay whisper-thin,
+  // strong direct relationships read somewhat thicker, and hovering any arc boosts it boldly.
+  float hovered = step(0.0, uHoverLink) * (1.0 - step(0.5, abs(aLink - uHoverLink)));
+  float isDotted = max(step(1.5, aType), 1.0 - step(0.30, strength));
+  float dottedWidth = mix(0.55, 0.95, focused);
+  float strongWidth = mix(0.95, 1.85, smoothstep(0.30, 0.78, strength)) *
+    mix(1.0, 1.28, focused);
+  float baseWidth = mix(strongWidth, dottedWidth, isDotted) *
+    mix(1.0, DOR_ARC_SECOND_WIDTH, second);
+  float hoverWidth = max(baseWidth * 2.1, mix(3.1, 2.35, isDotted));
+  float width = mix(baseWidth, hoverWidth, hovered);
 
   vec4 c0 = dorProject(aStartHi, aStartLo, aStartElev);
   vec4 c1 = dorProject(aEndHi, aEndLo, aEndElev);
@@ -317,7 +325,12 @@ void main() {
     return;
   }
   vec2 normal = len > 0.001 ? vec2(-dir.y, dir.x) / len : vec2(0.0, 1.0);
-  float glowWidth = max(width * DOR_ARC_GLOW_WIDTH + 2.5, width + 5.0);
+  float baseGlowWidth = mix(
+    max(width * 1.45 + 1.8, width + 3.2),
+    width + 2.0,
+    isDotted
+  );
+  float glowWidth = mix(baseGlowWidth, max(width * 2.4 + 4.5, 11.5), hovered);
   vec2 base = mix(scr0, scr1, aCorner.x);
   vec2 pos = base + normal * aCorner.y * glowWidth * 0.5;
   vec4 clip = mix(c0, c1, aCorner.x);
@@ -332,6 +345,7 @@ void main() {
   vDashed = step(1.5, aType);
   vDirection = direction;
   vFocused = focused;
+  vHovered = hovered;
   vArrivalAge = -1.0;
   for (int eventIndex = 0; eventIndex < 64; eventIndex++) {
     if (uArrivalPulses[eventIndex].x == aLink) vArrivalAge = uTime - uArrivalPulses[eventIndex].y;
@@ -361,21 +375,31 @@ in float vArrivalAge;
 in float vDirection;
 in float vSeed;
 in float vFocused;
+in float vHovered;
 in vec3 vColor;
 
 out vec4 outColor;
 
 void main() {
   float d = abs(vSidePx);
-  float halfCore = max(0.55, vCorePx * 0.5);
-  float core = 1.0 - smoothstep(halfCore - 0.55, halfCore + 0.75, d);
-  float glow = exp(-max(0.0, d - halfCore) / (halfCore + 2.4)) *
-    (0.32 + 0.42 * vStrength) * (1.0 - uDropGlow);
+  float isDotted = max(vDashed, 1.0 - step(0.30, vStrength));
+  float halfCore = max(0.28, vCorePx * 0.5);
+  float feather = mix(mix(0.6, 0.45, isDotted), 0.75, vHovered);
+  float core = 1.0 - smoothstep(max(0.0, halfCore - 0.35), halfCore + feather, d);
+  float glowDecay = mix(halfCore + mix(1.8, 0.9, isDotted), halfCore + 3.4, vHovered);
+  float glowStrength = mix(mix(0.24 + 0.28 * vStrength, 0.08, isDotted), 0.85, vHovered);
+  float glow = exp(-max(0.0, d - halfCore) / glowDecay) * glowStrength * (1.0 - uDropGlow);
 
-  // Subtle floor visibility lift so partial links (0.15–0.29) stay clear on dark tiles,
-  // while clearly reading as softer than Related (0.30+) and Strong (0.55+) arcs.
-  float visAlpha = clamp(vAlpha * mix(1.38, 1.08, smoothstep(0.15, 0.65, vStrength)), 0.0, 1.0);
-  float baseLine = (core * 0.95 + glow * 0.52) * visAlpha;
+  // Keep points as the primary focal point: rest-state arcs stay quiet and unobtrusive
+  // (especially dotted/thematic lines), stepping up when focused, and popping boldly on hover.
+  float restScale = mix(
+    mix(0.42, 0.64, smoothstep(0.30, 0.75, vStrength)),
+    0.26,
+    isDotted
+  );
+  float focusScale = mix(1.0, 0.76, isDotted);
+  float visAlpha = mix(clamp(vAlpha * mix(restScale, focusScale, vFocused), 0.0, 1.0), 1.0, vHovered);
+  float baseLine = (core * mix(0.92, 1.0, vHovered) + glow * mix(0.38, 0.78, vHovered)) * visAlpha;
 
   // Pattern encodes relationship kind & partial vs direct strength:
   // - Thematic (cyan): clean marching dashes
@@ -440,7 +464,9 @@ void main() {
   float highlight = clamp(flow + shimmer + arrival, 0.0, 1.0);
   // Taper subtly right at endpoints so arcs seat cleanly into story dots
   float endFade = smoothstep(0.0, 0.03, vT) * smoothstep(1.0, 0.97, vT);
-  alpha = max(alpha, highlight * mix(0.75, 1.0, vFocused)) * endFade;
+  float restHighlight = mix(0.42, 0.22, isDotted);
+  float hlScale = mix(mix(restHighlight, 0.95, vFocused), 1.0, vHovered);
+  alpha = max(alpha, highlight * hlScale) * endFade;
   if (alpha < 0.004) discard;
 
   vec3 highlightTint = vType < 0.5
@@ -448,7 +474,7 @@ void main() {
     : vType < 1.5
       ? vec3(1.0, 0.90, 0.98)
       : vec3(0.88, 0.99, 1.0);
-  vec3 color = mix(vColor, highlightTint, clamp(highlight * 0.85 + core * 0.18, 0.0, 0.92));
+  vec3 color = mix(vColor, highlightTint, clamp(highlight * 0.85 + core * (0.18 + 0.36 * vHovered), 0.0, 0.96));
   outColor = vec4(color, min(1.0, alpha));
 }
 `;

@@ -333,7 +333,50 @@ export class GlobeGpuData {
         (ARC_WIDTH_MIN + (ARC_WIDTH_MAX - ARC_WIDTH_MIN) * strength) *
         (state > 2.5 ? ARC_SECOND_WIDTH_SCALE : 1);
       if (
-        hitArcSegments(arcs, offset, this.arcSegments, projection, x, y, Math.max(5, width + 6) / 2)
+        hitArcSegments(arcs, offset, this.arcSegments, projection, x, y, Math.max(8, width + 8) / 2)
+      )
+        return index;
+    }
+    return null;
+  }
+
+  /** CPU screen-space hit-test over all currently visible arcs (works at rest and in focus). */
+  hitAnyArc(
+    projection: ArcProjection,
+    x: number,
+    y: number,
+    options: {
+      zoom: number;
+      time: number;
+      focusAt: number;
+      hasFocus: boolean;
+      floor: number;
+      dropThematic: boolean;
+    },
+  ): number | null {
+    for (let index = this.linkActive.length - 1; index >= 0; index--) {
+      if (!this.linkActive[index]) continue;
+      const override = this.arcOverrides.get(index);
+      const arcs = override ?? this.initialArcs;
+      const offset = override ? 0 : index * this.arcSegments;
+      const state = this.arcData[index * 4]!;
+      const strength = Math.abs(this.arcData[index * 4 + 3]!);
+      const alpha = arcVisibility({
+        ...options,
+        length: arcs.length[offset]!,
+        strength,
+        type: arcs.type[offset]!,
+        state,
+        prev: this.arcData[index * 4 + 1]!,
+        at: this.arcData[index * 4 + 2]!,
+        dimmed: this.arcData[index * 4 + 3]! < 0,
+      });
+      if (alpha < ARC_ALPHA_CUTOFF) continue;
+      const width =
+        (ARC_WIDTH_MIN + (ARC_WIDTH_MAX - ARC_WIDTH_MIN) * strength) *
+        (state > 2.5 ? ARC_SECOND_WIDTH_SCALE : 1);
+      if (
+        hitArcSegments(arcs, offset, this.arcSegments, projection, x, y, Math.max(9, width + 8) / 2)
       )
         return index;
     }

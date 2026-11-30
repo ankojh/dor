@@ -172,9 +172,9 @@ export const DOT_RADIUS_BASE = 2;
 export const DOT_RADIUS_SOURCE = 3.6;
 export const DOT_RADIUS_HEAT = 1.4;
 export const DOT_SIZE_NORMALIZER = 7;
-/** GPU dot radius before the zoom scale: base + normalised story size. */
-export const DOT_GPU_BASE = 1.7;
-export const DOT_GPU_SCALE = 2.9;
+/** GPU dot radius before the zoom scale: story points are the primary visual focus. */
+export const DOT_GPU_BASE = 2.5;
+export const DOT_GPU_SCALE = 3.5;
 
 /** Dot radius in CSS pixels: 2 px base, size by source count, glow by heat. */
 export function dotRadiusPx(sources: number, heat: number): number {

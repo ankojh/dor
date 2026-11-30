@@ -398,6 +398,10 @@ func (r *fetcherRuntime) processGDELTFile(ctx context.Context, out *Emitter, src
 			Hints:       hints,
 			Burst:       true,
 		}
+		if !isEnglishArticle("", raw.Title, raw.Summary) {
+			seen.Add(item.URL, publishNow)
+			continue
+		}
 		accepted, err := r.publishRaw(ctx, out, bus.SubjectArticleRaw, raw)
 		if err != nil {
 			return published, fmt.Errorf("publish %s: %w", item.URL, err)

@@ -1,28 +1,34 @@
 /**
- * Subtle Discord-inspired Web Audio chime played on live news arrivals.
+ * Subtle, soothing submarine-sonar Web Audio pulse played once per live news arrival.
  *
- * Uses zero external assets: synthesises a warm two-note harmonic bell/marimba
- * dyad through a gentle low-pass filter, auto-unlocks on the first user
- * gesture, coalesces rapid bursts so streams never clip, and persists the
- * user's mute choice in localStorage.
+ * Uses zero external assets: synthesises a warm, low-register underwater sonar
+ * beep with a soft sub-octave cushion and faint distant echo through a gentle
+ * low-pass filter. Every arriving news item produces one distinct beep; when
+ * multiple items arrive in the same moment (e.g. 10 in a batch), they are
+ * micro-staggered on AudioContext time so all 10 play cleanly in sequence
+ * without clipping or overlapping into noise.
  */
 
 const STORAGE_KEY = "dor.chime.muted";
-export const MIN_CHIME_GAP_MS = 360;
+/** Stagger between consecutive submarine beeps when multiple news items arrive together. */
+export const SONAR_STAGGER_S = 0.115;
 
-/** Subtle musical base frequencies (Hz) around B4–E5 for category variety. */
+/**
+ * Calm, warm underwater sonar tones (Hz) in the low-mid register (B3–E4) so
+ * even a rhythmic sequence of beeps feels pleasant rather than piercing.
+ */
 const CATEGORY_ROOTS_HZ: readonly number[] = [
-  523.25, // 0 Other: C5
-  493.88, // 1 Conflict: B4
-  523.25, // 2 Politics: C5
-  587.33, // 3 Economy: D5
-  659.25, // 4 Tech: E5
-  587.33, // 5 Climate: D5
-  440.0, // 6 Disaster: A4
-  523.25, // 7 Health: C5
-  659.25, // 8 Science: E5
-  587.33, // 9 Sports: D5
-  523.25, // 10 Culture: C5
+  293.66, // 0 Other: D4
+  261.63, // 1 Conflict: C4 (deep, calm)
+  293.66, // 2 Politics: D4
+  311.13, // 3 Economy: Eb4
+  329.63, // 4 Tech: E4
+  293.66, // 5 Climate: D4
+  246.94, // 6 Disaster: B3 (deepest)
+  293.66, // 7 Health: D4
+  329.63, // 8 Science: E4
+  311.13, // 9 Sports: Eb4
+  293.66, // 10 Culture: D4
 ];
 
 type AudioCtxCtor = new () => AudioContext;
@@ -57,13 +63,11 @@ export function writeStoredChimeMuted(muted: boolean): void {
 export class NewsChime {
   private ctx: AudioContext | null = null;
   private muted: boolean;
-  private lastPlayedAt = Number.NEGATIVE_INFINITY;
+  private nextSlotTime = 0;
   private unlockInstalled = false;
-  private readonly now: () => number;
 
-  constructor(options?: { muted?: boolean; now?: () => number }) {
+  constructor(options?: { muted?: boolean }) {
     this.muted = options?.muted ?? readStoredChimeMuted();
-    this.now = options?.now ?? (() => Date.now());
   }
 
   isMuted(): boolean {
@@ -102,26 +106,24 @@ export class NewsChime {
   }
 
   /**
-   * Play the two-note arrival chime unless muted or inside the burst-coalesce
-   * window. Returns true when a chime was scheduled.
+   * Schedule one subtle submarine-sonar beep for an arriving news item.
+   * Multiple calls at the same moment are cleanly staggered by SONAR_STAGGER_S
+   * so N arrivals produce N distinct, musical beeps.
    */
   play(category = 0, options?: { force?: boolean }): boolean {
     if (this.muted) return false;
-    const now = this.now();
-    if (!options?.force && now - this.lastPlayedAt < MIN_CHIME_GAP_MS) {
-      return false;
-    }
     const ctx = this.ensureContext();
     if (!ctx) return false;
     if (ctx.state === "suspended") {
       void ctx.resume().catch(() => {});
-      // Still schedule if the browser is transitioning out of suspended on a gesture,
-      // otherwise skip so queued chimes do not burst loudly later on first click.
       if (!options?.force) return false;
     }
-    this.lastPlayedAt = now;
-    const baseHz = CATEGORY_ROOTS_HZ[Math.max(0, Math.min(CATEGORY_ROOTS_HZ.length - 1, category))] ?? 523.25;
-    this.scheduleNotes(ctx, baseHz);
+    const baseHz =
+      CATEGORY_ROOTS_HZ[Math.max(0, Math.min(CATEGORY_ROOTS_HZ.length - 1, category))] ?? 293.66;
+    const earliest = ctx.currentTime + 0.008;
+    const startAt = Math.max(earliest, this.nextSlotTime);
+    this.nextSlotTime = startAt + SONAR_STAGGER_S;
+    this.scheduleSonarPulse(ctx, baseHz, startAt);
     return true;
   }
 
@@ -137,57 +139,53 @@ export class NewsChime {
     return this.ctx;
   }
 
-  private scheduleNotes(ctx: AudioContext, baseHz: number): void {
-    const t0 = ctx.currentTime + 0.005;
+  private scheduleSonarPulse(ctx: AudioContext, baseHz: number, t0: number): void {
+    // Warm underwater acoustic low-pass filter so there is zero metallic harshness.
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
-    filter.frequency.setValueAtTime(3400, t0);
-    filter.Q.setValueAtTime(0.7, t0);
+    filter.frequency.setValueAtTime(760, t0);
+    filter.Q.setValueAtTime(1.1, t0);
 
     const master = ctx.createGain();
-    master.gain.setValueAtTime(0.16, t0);
+    master.gain.setValueAtTime(0.052, t0);
     filter.connect(master);
     master.connect(ctx.destination);
 
-    // Note 1: warm root pop (e.g. C5)
-    this.voice(ctx, filter, baseHz, t0, 0.19, 0.9);
-    // Note 2: ascending perfect fourth (Discord-style bright uplifting chime)
-    this.voice(ctx, filter, baseHz * 1.3348, t0 + 0.072, 0.27, 1.0);
+    // 1. Primary liquid submarine beep: soft rounded attack, crisp smooth decay.
+    this.sonarVoice(ctx, filter, baseHz, t0, 0.016, 0.34, 0.85, baseHz * 0.992);
+
+    // 2. Subtle warm sub-octave body for velvet depth.
+    this.sonarVoice(ctx, filter, baseHz * 0.5, t0, 0.022, 0.24, 0.32, baseHz * 0.5);
+
+    // 3. Faint distant acoustic echo (~150 ms later).
+    this.sonarVoice(ctx, filter, baseHz, t0 + 0.15, 0.02, 0.28, 0.16, baseHz * 0.99);
   }
 
-  private voice(
+  private sonarVoice(
     ctx: AudioContext,
     target: AudioNode,
-    freq: number,
+    startHz: number,
     start: number,
+    attack: number,
     duration: number,
     level: number,
+    endHz: number,
   ): void {
     const env = ctx.createGain();
     env.gain.setValueAtTime(0.0001, start);
-    env.gain.linearRampToValueAtTime(level, start + 0.006);
+    env.gain.linearRampToValueAtTime(level, start + attack);
     env.gain.exponentialRampToValueAtTime(0.0001, start + duration);
     env.connect(target);
 
-    const fundamental = ctx.createOscillator();
-    fundamental.type = "sine";
-    fundamental.frequency.setValueAtTime(freq, start);
-    fundamental.connect(env);
-    fundamental.start(start);
-    fundamental.stop(start + duration + 0.02);
-
-    // Gentle bell-like harmonic shimmer (soft 2nd harmonic)
-    const shimmerGain = ctx.createGain();
-    shimmerGain.gain.setValueAtTime(0.16, start);
-    shimmerGain.gain.exponentialRampToValueAtTime(0.001, start + duration * 0.65);
-    shimmerGain.connect(env);
-
-    const harmonic = ctx.createOscillator();
-    harmonic.type = "triangle";
-    harmonic.frequency.setValueAtTime(freq * 2, start);
-    harmonic.connect(shimmerGain);
-    harmonic.start(start);
-    harmonic.stop(start + duration + 0.02);
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(startHz, start);
+    if (endHz !== startHz) {
+      osc.frequency.exponentialRampToValueAtTime(endHz, start + duration);
+    }
+    osc.connect(env);
+    osc.start(start);
+    osc.stop(start + duration + 0.025);
   }
 }
 

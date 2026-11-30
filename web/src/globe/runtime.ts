@@ -24,6 +24,7 @@ import { greatCirclePoint, mercatorToLngLat } from "./mercator";
 import { RIPPLE_LIFETIME_SECONDS } from "./ripples";
 import { ARC_MIN_STRENGTH, DEFAULT_STRENGTH_FLOOR, categoryColor, linkColor, linkLabel } from "./encoding";
 import { relationshipStrengthTier } from "../ui/links";
+import { clusterStories, type StoryCluster } from "./clusters";
 import { shouldIgnoreGlobeKeys } from "../keyboard";
 import { buildLabelsOnlyStyle } from "./style/dor-labels";
 import { TilePrefetcher } from "./tile-prefetch";
@@ -46,10 +47,15 @@ const WORLD_SOURCE = "dor-world-land";
 const WORLD_FILL_LAYER = "dor-world-land-fill";
 const WORLD_LINE_LAYER = "dor-world-land-line";
 const AGG_SOURCE = "dor-aggregates";
-const AGG_CIRCLE_LAYER = "dor-aggregate-circles";
 const AGG_COUNT_LAYER = "dor-aggregate-count";
 const HEX_SOURCE = "dor-aggregate-hex";
+const HEX_OUTER_LAYER = "dor-aggregate-hex-outer";
+const HEX_MID_LAYER = "dor-aggregate-hex-mid";
 const HEX_LAYER = "dor-aggregate-hex-fill";
+const HEX_GLOW_LAYER = "dor-aggregate-hex-glow";
+const HEX_HOVER_SOURCE = "dor-aggregate-hex-hover";
+const HEX_HOVER_FILL_LAYER = "dor-aggregate-hex-hover-fill";
+const HEX_HOVER_LINE_LAYER = "dor-aggregate-hex-hover-line";
 const AREA_SOURCE = "dor-story-areas";
 const AREA_LAYER = "dor-story-areas";
 const RING_SOURCE = "dor-distance-rings";
@@ -133,8 +139,19 @@ export type GlobeState = {
   focusLatencyMs?: number;
 };
 
+export type { StoryCluster };
+
+export type HoveredCluster = {
+  cluster: StoryCluster;
+  screenX: number;
+  screenY: number;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
 type RuntimeOptions = {
   onArrivalHover?: (storyId: string | null) => void;
+  onClusterHover?: (hover: HoveredCluster | null) => void;
   onState?: (state: GlobeState) => void;
   onFocus?: (focus: FocusDetails | null) => void;
   onLinkClick?: (link: LinkInfo) => void;
@@ -146,7 +163,13 @@ type RuntimeOptions = {
 type AggregateFeature = {
   type: "Feature";
   geometry: { type: "Point"; coordinates: [number, number] };
-  properties: { count: number; color: string };
+  properties: {
+    id: string;
+    count: number;
+    countLabel: string;
+    radius: number;
+    color: string;
+  };
 };
 
 function hexColor(rgb: readonly [number, number, number]): string {
@@ -234,6 +257,10 @@ export class LiveGlobe {
   private match: MatchSummary = { active: false, matched: 0, total: 0 };
   private hoverLink: number | null = null;
   private hoverRaf: number | null = null;
+  private clusters: StoryCluster[] = [];
+  private lastClusterZoom = Number.NaN;
+  private hoveredClusterId: string | null = null;
+  private zoomClusterRaf: number | null = null;
   private readonly tiles: TilePrefetcher;
 
   private frameSamples: number[] = [];
@@ -316,7 +343,11 @@ export class LiveGlobe {
     this.labels.add();
     this.setCoastlineVisible(this.coastlineVisible);
     this.ready = true;
-    this.map.on("movestart", () => this.patches.setGestureActive(true));
+    this.map.on("movestart", () => {
+      this.patches.setGestureActive(true);
+      this.clearHoveredCluster();
+    });
+    this.map.on("zoom", this.onZoom);
     this.map.on("moveend", () => {
       this.patches.setGestureActive(false);
       this.applyPendingPatches();
@@ -564,54 +595,97 @@ export class LiveGlobe {
         },
       });
     }
-    if (!this.map.getSource(AGG_SOURCE)) {
-      this.map.addSource(AGG_SOURCE, {
-        type: "geojson",
-        data: { type: "FeatureCollection", features: [] },
-      });
-      this.map.addLayer({
-        id: AGG_CIRCLE_LAYER,
-        type: "circle",
-        source: AGG_SOURCE,
-        paint: {
-          "circle-radius": ["interpolate", ["linear"], ["get", "count"], 1, 5, 30, 22],
-          "circle-color": ["get", "color"],
-          "circle-opacity": 0.16,
-          "circle-stroke-width": 1,
-          "circle-stroke-color": ["get", "color"],
-          "circle-stroke-opacity": 0.36,
-        },
-      });
-      this.map.addLayer({
-        id: AGG_COUNT_LAYER,
-        type: "symbol",
-        source: AGG_SOURCE,
-        layout: {
-          "text-field": ["to-string", ["get", "count"]],
-          "text-font": ["Noto Sans Regular"],
-          "text-size": 10,
-          "text-allow-overlap": true,
-        },
-        paint: {
-          "text-color": "#e8f3ff",
-          "text-halo-color": "rgba(3,5,11,0.9)",
-          "text-halo-width": 1,
-        },
-      });
-    }
     if (!this.map.getSource(HEX_SOURCE)) {
       this.map.addSource(HEX_SOURCE, {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
       });
       this.map.addLayer({
+        id: HEX_OUTER_LAYER,
+        type: "fill",
+        source: HEX_SOURCE,
+        filter: ["==", ["get", "tier"], "outer"],
+        paint: {
+          "fill-color": ["get", "color"],
+          "fill-opacity": ["interpolate", ["linear"], ["get", "count"], 1, 0.045, 8, 0.07, 40, 0.1],
+        },
+      });
+      this.map.addLayer({
+        id: HEX_MID_LAYER,
+        type: "fill",
+        source: HEX_SOURCE,
+        filter: ["==", ["get", "tier"], "mid"],
+        paint: {
+          "fill-color": ["get", "color"],
+          "fill-opacity": ["interpolate", ["linear"], ["get", "count"], 1, 0.075, 8, 0.12, 40, 0.17],
+        },
+      });
+      this.map.addLayer({
         id: HEX_LAYER,
         type: "fill",
         source: HEX_SOURCE,
+        filter: ["==", ["get", "tier"], "core"],
         paint: {
           "fill-color": ["get", "color"],
-          "fill-opacity": 0.1,
-          "fill-outline-color": ["get", "color"],
+          "fill-opacity": ["interpolate", ["linear"], ["get", "count"], 1, 0.13, 8, 0.2, 40, 0.28],
+        },
+      });
+      this.map.addLayer({
+        id: HEX_GLOW_LAYER,
+        type: "line",
+        source: HEX_SOURCE,
+        filter: ["==", ["get", "tier"], "mid"],
+        paint: {
+          "line-color": ["get", "color"],
+          "line-width": ["interpolate", ["linear"], ["get", "count"], 1, 4.5, 20, 7.5],
+          "line-blur": 6,
+          "line-opacity": 0.24,
+        },
+      });
+      this.map.addSource(HEX_HOVER_SOURCE, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+      this.map.addLayer({
+        id: HEX_HOVER_FILL_LAYER,
+        type: "fill",
+        source: HEX_HOVER_SOURCE,
+        paint: {
+          "fill-color": ["get", "color"],
+          "fill-opacity": 0.22,
+        },
+      });
+      this.map.addLayer({
+        id: HEX_HOVER_LINE_LAYER,
+        type: "line",
+        source: HEX_HOVER_SOURCE,
+        paint: {
+          "line-color": "#eef6ff",
+          "line-width": 3.5,
+          "line-blur": 3.5,
+          "line-opacity": 0.72,
+        },
+      });
+    }
+    if (!this.map.getSource(AGG_SOURCE)) {
+      this.map.addSource(AGG_SOURCE, {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+      this.map.addLayer({
+        id: AGG_COUNT_LAYER,
+        type: "symbol",
+        source: AGG_SOURCE,
+        layout: {
+          "text-field": ["get", "countLabel"],
+          "text-font": ["Noto Sans Regular"],
+          "text-size": 11,
+          "text-allow-overlap": true,
+        },
+        paint: {
+          "text-color": "#e8f3ff",
+          "text-halo-color": "rgba(3,5,11,0.94)",
+          "text-halo-width": 1.2,
         },
       });
     }
@@ -656,7 +730,19 @@ export class LiveGlobe {
   private installInteractions(): void {
     this.map.on("click", (event) => {
       if (this.contextLost) return;
-      // Dots first: an arc crossing a dot must not steal the dot's click.
+      // Direct cluster / story dot click first (slightly tighter than hover so adjacent arcs stay easy to click).
+      const clusterHit = this.pickClusterAt(event.point.x, event.point.y, 4);
+      if (clusterHit) {
+        if (!this.focused && clusterHit.cluster.canSplitOnZoom) {
+          this.zoomToCluster(clusterHit.cluster);
+          return;
+        }
+        const lead = clusterHit.cluster.stories[0];
+        if (lead) {
+          this.focusStoryId(lead.story.id);
+          return;
+        }
+      }
       const pick = this.layer.pickNow(event.point.x, event.point.y);
       if (pick?.kind === "story") {
         const entry = this.data?.stories[pick.index];
@@ -676,6 +762,16 @@ export class LiveGlobe {
         const info = this.linkInfo(pick.index);
         if (info) this.options.onLinkClick?.(info);
         return;
+      }
+      if (this.linesVisible) {
+        const hoveredIdx = this.hoverLink ?? this.layer.hoverAnyArc(event.point.x, event.point.y);
+        if (hoveredIdx !== null) {
+          const info = this.linkInfo(hoveredIdx);
+          if (info) {
+            this.options.onLinkClick?.(info);
+            return;
+          }
+        }
       }
       const farHit = this.layer.pickFarSideRipple(event.point.x, event.point.y);
       if (farHit) {
@@ -1018,6 +1114,15 @@ export class LiveGlobe {
     this.applyFocus(index, true);
   }
 
+  zoomToCluster(cluster: Pick<StoryCluster, "lng" | "lat" | "splitZoom">): void {
+    this.clearHoveredCluster();
+    this.flyTo([cluster.lng, cluster.lat], cluster.splitZoom);
+  }
+
+  getClusters(): readonly StoryCluster[] {
+    return this.clusters;
+  }
+
   clearFocus(): void {
     if (!this.mirror || !this.data) return;
     const nowSec = (Date.now() - this.data.init.epochMs) / 1000;
@@ -1227,33 +1332,42 @@ export class LiveGlobe {
 
   private updateHoverLabel(index: number | null): void {
     const source = this.map.getSource(LINK_HOVER_SOURCE) as GeoJSONSource | undefined;
-    if (!source) return;
-    if (index === null || !this.focused || !this.data) {
+    if (index === null || !this.data) {
       this.hoverLink = null;
-      source.setData({ type: "FeatureCollection", features: [] });
+      this.layer.setHoverLink(null);
+      source?.setData({ type: "FeatureCollection", features: [] });
       return;
     }
-    const link = this.focused.hud.links.find((candidate) => candidate.index === index);
     const a = this.data.init.links.a[index];
     const b = this.data.init.links.b[index];
-    if (!link || a === undefined || b === undefined) {
-      source.setData({ type: "FeatureCollection", features: [] });
+    const type = this.data.init.links.type[index];
+    const strength = this.data.init.links.strength[index];
+    if (a === undefined || b === undefined || type === undefined || !strength) {
+      this.hoverLink = null;
+      this.layer.setHoverLink(null);
+      source?.setData({ type: "FeatureCollection", features: [] });
       return;
     }
     const start = this.data.stories[a];
     const end = this.data.stories[b];
-    if (!start || !end) return;
+    if (!start || !end) {
+      this.hoverLink = null;
+      this.layer.setHoverLink(null);
+      source?.setData({ type: "FeatureCollection", features: [] });
+      return;
+    }
     const mid = greatCirclePoint([start.lng, start.lat], [end.lng, end.lat], 0.5);
     this.hoverLink = index;
-    source.setData({
+    this.layer.setHoverLink(index);
+    source?.setData({
       type: "FeatureCollection",
       features: [
         {
           type: "Feature",
           geometry: { type: "Point", coordinates: mid },
           properties: {
-            label: `${linkLabel(link.type)} · ${relationshipStrengthTier(link.strength).label} (${link.strength.toFixed(2)}) · Click for details`,
-            color: hexColor(linkColor(link.type)),
+            label: `${linkLabel(type)} · ${relationshipStrengthTier(strength).label} (${strength.toFixed(2)}) · Click for details`,
+            color: hexColor(linkColor(type)),
           },
         },
       ],
@@ -1264,11 +1378,86 @@ export class LiveGlobe {
     this.updateHoverLabel(null);
   }
 
+  private readonly onZoom = (): void => {
+    if (!this.ready || this.destroyed) return;
+    const zoom = this.map.getZoom();
+    if (Number.isFinite(this.lastClusterZoom) && Math.abs(zoom - this.lastClusterZoom) < 0.22) {
+      return;
+    }
+    if (this.zoomClusterRaf !== null) return;
+    this.zoomClusterRaf = requestAnimationFrame(() => {
+      this.zoomClusterRaf = null;
+      if (!this.destroyed && this.ready) this.updateAggregates();
+    });
+  };
+
+  private setHoverRing(cluster: StoryCluster | null): void {
+    const nextId = cluster?.id ?? null;
+    if (nextId === this.hoveredClusterId) return;
+    this.hoveredClusterId = nextId;
+    const source = this.map.getSource(HEX_HOVER_SOURCE) as GeoJSONSource | undefined;
+    if (!source) return;
+    if (!cluster) {
+      source.setData({ type: "FeatureCollection", features: [] });
+      return;
+    }
+    source.setData({
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          geometry: { type: "Polygon", coordinates: [cluster.midHexRing] },
+          properties: {
+            color: cluster.color,
+          },
+        },
+      ],
+    });
+  }
+
+  private clearHoveredCluster(): void {
+    this.setHoverRing(null);
+    this.options.onClusterHover?.(null);
+    if (this.ready && !this.destroyed) {
+      this.map.getCanvas().style.cursor = "";
+    }
+  }
+
+  private pickClusterAt(
+    x: number,
+    y: number,
+    padPx = 14,
+  ): { cluster: StoryCluster; screenX: number; screenY: number } | null {
+    if (!this.ready || !this.data || this.clusters.length === 0) return null;
+    const center = this.map.getCenter();
+    const isGlobe = this.map.getZoom() < 5.5;
+    let best: { cluster: StoryCluster; screenX: number; screenY: number; score: number } | null =
+      null;
+    for (const cluster of this.clusters) {
+      if (isGlobe && !frontHemisphere(cluster.lng, cluster.lat, center.lng, center.lat)) {
+        continue;
+      }
+      const projected = this.map.project([cluster.lng, cluster.lat]);
+      const dist = Math.hypot(projected.x - x, projected.y - y);
+      // Match the soft organic hexagon footprint cleanly, scaled by story volume.
+      const hitRadius = padPx >= 10
+        ? Math.max(16, cluster.radiusPx * 1.15)
+        : Math.max(14, cluster.radiusPx * 1.0);
+      if (dist > hitRadius) continue;
+      const score = dist;
+      if (!best || score < best.score) {
+        best = { cluster, screenX: projected.x, screenY: projected.y, score };
+      }
+    }
+    return best ? { cluster: best.cluster, screenX: best.screenX, screenY: best.screenY } : null;
+  }
+
   private readonly onMouseLeave = (): void => {
     this.options.onArrivalHover?.(null);
     if (this.hoverRaf !== null) cancelAnimationFrame(this.hoverRaf);
     this.hoverRaf = null;
     this.clearHoverLabel();
+    this.clearHoveredCluster();
   };
 
   private readonly onMouseMove = (event: MapMouseEvent): void => {
@@ -1277,8 +1466,9 @@ export class LiveGlobe {
     this.hoverRaf = requestAnimationFrame(() => {
       this.hoverRaf = null;
       if (this.contextLost) return;
+      const canvas = this.map.getCanvas();
       let hovered: string | null = null;
-      let nearest = 24;
+      let nearest = 26;
       const init = this.data?.init;
       if (init) {
         const ageNow = (Date.now() - init.epochMs) / 1000;
@@ -1307,11 +1497,45 @@ export class LiveGlobe {
           }
         }
       }
+
+      const clusterHit = this.pickClusterAt(point.x, point.y, 14);
+      if (clusterHit) {
+        this.setHoverRing(clusterHit.cluster);
+        canvas.style.cursor = "pointer";
+        this.options.onClusterHover?.({
+          cluster: clusterHit.cluster,
+          screenX: clusterHit.screenX,
+          screenY: clusterHit.screenY,
+          viewportWidth: canvas.clientWidth,
+          viewportHeight: canvas.clientHeight,
+        });
+        this.options.onArrivalHover?.(hovered ?? clusterHit.cluster.stories[0]?.story.id ?? null);
+        if (this.hoverLink !== null) this.clearHoverLabel();
+        return;
+      }
+
+      this.setHoverRing(null);
+      this.options.onClusterHover?.(null);
       this.options.onArrivalHover?.(hovered);
-      if (!this.focused || !this.linesVisible) return;
-      const indices = this.focused.hud.links.map((link) => link.index).sort((a, b) => a - b);
-      const index = this.layer.hoverFocusedArc(indices, point.x, point.y);
-      if (index !== this.hoverLink) this.updateHoverLabel(index);
+
+      if (this.linesVisible) {
+        const index = this.focused
+          ? this.layer.hoverFocusedArc(
+              this.focused.hud.links.map((link) => link.index).sort((a, b) => a - b),
+              point.x,
+              point.y,
+            )
+          : this.layer.hoverAnyArc(point.x, point.y);
+        if (index !== this.hoverLink) this.updateHoverLabel(index);
+        if (index !== null) {
+          canvas.style.cursor = "pointer";
+          return;
+        }
+      } else if (this.hoverLink !== null) {
+        this.clearHoverLabel();
+      }
+      const farHit = this.layer.pickFarSideRipple(point.x, point.y);
+      canvas.style.cursor = farHit ? "pointer" : "";
     });
   };
 
@@ -1498,78 +1722,88 @@ export class LiveGlobe {
   private updateAggregates(): void {
     if (!this.ready) return;
     const zoom = this.map.getZoom();
+    this.lastClusterZoom = zoom;
     const source = this.map.getSource(AGG_SOURCE) as GeoJSONSource | undefined;
-    if (!source) return;
-    const show = !this.focused && zoom < 4.2 && (this.data?.stories.length ?? 0) > 0;
-    this.map.setLayoutProperty(AGG_CIRCLE_LAYER, "visibility", "none");
-    this.map.setLayoutProperty(AGG_COUNT_LAYER, "visibility", show ? "visible" : "none");
-    this.map.setLayoutProperty(HEX_LAYER, "visibility", show ? "visible" : "none");
     const hexSource = this.map.getSource(HEX_SOURCE) as GeoJSONSource | undefined;
-    if (!show || !this.data) {
+    if (!source || !hexSource) return;
+    const hasStories = (this.data?.stories.length ?? 0) > 0;
+    const showHexes = !this.focused && hasStories;
+    for (const layerId of [HEX_OUTER_LAYER, HEX_MID_LAYER, HEX_LAYER, HEX_GLOW_LAYER, AGG_COUNT_LAYER]) {
+      if (this.map.getLayer(layerId)) {
+        this.map.setLayoutProperty(layerId, "visibility", showHexes ? "visible" : "none");
+      }
+    }
+    if (!hasStories || !this.data) {
+      this.clusters = [];
       source.setData({ type: "FeatureCollection", features: [] });
-      hexSource?.setData({ type: "FeatureCollection", features: [] });
+      hexSource.setData({ type: "FeatureCollection", features: [] });
+      this.clearHoveredCluster();
       return;
     }
-    const cell = zoom < 2 ? 18 : 8;
-    const buckets = new Map<
-      string,
-      { count: number; lng: number; lat: number; categories: Float32Array }
-    >();
-    for (const entry of this.data.stories) {
-      if (!entry) continue;
-      const key = `${Math.floor(entry.lng / cell)}:${Math.floor(entry.lat / cell)}`;
-      const bucket = buckets.get(key) ?? {
-        count: 0,
-        lng: 0,
-        lat: 0,
-        categories: new Float32Array(11),
-      };
-      bucket.count++;
-      bucket.lng += entry.lng;
-      bucket.lat += entry.lat;
-      bucket.categories[entry.category] = (bucket.categories[entry.category] ?? 0) + 1;
-      buckets.set(key, bucket);
+
+    this.clusters = clusterStories(this.data.stories, zoom);
+    if (!showHexes) {
+      source.setData({ type: "FeatureCollection", features: [] });
+      hexSource.setData({ type: "FeatureCollection", features: [] });
+      return;
     }
-    const dominant = (categories: Float32Array): number => {
-      let best = 0;
-      for (let category = 1; category < categories.length; category++) {
-        if ((categories[category] ?? 0) > (categories[best] ?? 0)) best = category;
-      }
-      return best;
-    };
-    const features: AggregateFeature[] = [...buckets.values()].map((bucket) => ({
+    const features: AggregateFeature[] = this.clusters.map((cluster) => ({
       type: "Feature",
       geometry: {
         type: "Point",
-        coordinates: [bucket.lng / bucket.count, bucket.lat / bucket.count],
+        coordinates: [cluster.lng, cluster.lat],
       },
       properties: {
-        count: bucket.count,
-        color: hexColor(categoryColor(dominant(bucket.categories))),
+        id: cluster.id,
+        count: cluster.count,
+        countLabel: cluster.count >= 2 ? String(cluster.count) : "",
+        radius: cluster.radiusPx,
+        color: cluster.color,
       },
     }));
     source.setData({ type: "FeatureCollection", features });
-    const hexFeatures = [...buckets.values()].map((bucket) => {
-      const centerLng = bucket.lng / bucket.count;
-      const centerLat = bucket.lat / bucket.count;
-      const radius = cell * 0.55;
-      const color = hexColor(categoryColor(dominant(bucket.categories)));
-      const ring: [number, number][] = [];
-      for (let i = 0; i <= 6; i++) {
-        const angle = (i / 6) * Math.PI * 2;
-        ring.push([
-          centerLng +
-            (radius * Math.cos(angle)) / Math.max(0.2, Math.cos((centerLat * Math.PI) / 180)),
-          centerLat + radius * Math.sin(angle),
-        ]);
-      }
-      return {
+    const hexFeatures = this.clusters.flatMap((cluster) => [
+      {
         type: "Feature" as const,
-        geometry: { type: "Polygon" as const, coordinates: [ring] },
-        properties: { count: bucket.count, color },
-      };
-    });
-    hexSource?.setData({ type: "FeatureCollection", features: hexFeatures });
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [cluster.outerHexRing],
+        },
+        properties: {
+          id: cluster.id,
+          tier: "outer",
+          count: cluster.count,
+          color: cluster.color,
+        },
+      },
+      {
+        type: "Feature" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [cluster.midHexRing],
+        },
+        properties: {
+          id: cluster.id,
+          tier: "mid",
+          count: cluster.count,
+          color: cluster.color,
+        },
+      },
+      {
+        type: "Feature" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [cluster.hexRing],
+        },
+        properties: {
+          id: cluster.id,
+          tier: "core",
+          count: cluster.count,
+          color: cluster.color,
+        },
+      },
+    ]);
+    hexSource.setData({ type: "FeatureCollection", features: hexFeatures });
   }
 
   private updateEdgeMarkers(): void {
@@ -1889,6 +2123,8 @@ export class LiveGlobe {
     if (this.frameHandle !== null) cancelAnimationFrame(this.frameHandle);
     if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
     if (this.hoverRaf !== null) cancelAnimationFrame(this.hoverRaf);
+    if (this.zoomClusterRaf !== null) cancelAnimationFrame(this.zoomClusterRaf);
+    this.map.off("zoom", this.onZoom);
     window.removeEventListener("keydown", this.onKeyDown);
     this.map.off("webglcontextlost", this.onContextLost);
     this.map.off("webglcontextrestored", this.onContextRestored);

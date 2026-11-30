@@ -1825,7 +1825,7 @@ sources:
     region: east-asia
     lang: en
     interval_s: 60
-    enabled: true
+    enabled: false # disabled: serves Indonesian RSS (terkini.xml), outside English-only scope
     terms_ok: true
     terms_note: "Publisher terms checked 2026-11-21: https://www.antaranews.com/berita/5836791/penyadapan-ilegal-depolitisasi-intelijen-demi-ne. No personal/non-commercial restriction covering the feed was found; headline, snippet and link only, attributed."
     notes: "feed check 2026-11-20: ok, 50 items, newest 2026-11-21T06:36:32Z"
@@ -1933,7 +1933,7 @@ sources:
     region: east-asia
     lang: en
     interval_s: 60
-    enabled: true
+    enabled: false # disabled: serves Japanese RSS (newsheadlines.rdf), outside English-only scope
     terms_ok: true
     terms_note: "No published terms page found after checking the publisher site on 2026-11-21; robots.txt allows the feed path; headline, snippet and link only, attributed."
     notes: "feed check 2026-11-20: ok, 40 items, newest 2026-11-21T03:23:02Z"
@@ -1945,7 +1945,7 @@ sources:
     region: east-asia
     lang: en
     interval_s: 60
-    enabled: true
+    enabled: false # disabled: serves Japanese RSS (mainichi-flash.rss), outside English-only scope
     terms_ok: true
     terms_note: "Publisher terms checked 2026-11-21: https://mainichi.jp/USmidterm2026. No personal/non-commercial restriction covering the feed was found; headline, snippet and link only, attributed."
     notes: "feed check 2026-11-20: ok, 20 items, newest 2026-11-21T06:32:34Z"
@@ -2245,7 +2245,7 @@ sources:
     region: latin-america
     lang: en
     interval_s: 60
-    enabled: true
+    enabled: false # disabled: serves Spanish RSS (prensa-latina.cu/rss), outside English-only scope
     terms_ok: true
     terms_note: "Publisher terms checked 2026-11-21: https://www.prensa-latina.cu/2025/10/25/legalizacion-de-mas-de-200-partidos-marca-semana-n. No personal/non-commercial restriction covering the feed was found; headline, snippet and link only, attributed."
     notes: "feed check 2026-11-20: ok, 10 items, newest 2026-11-21T07:30:23Z"

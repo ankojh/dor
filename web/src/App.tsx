@@ -55,7 +55,7 @@ import {
   type AlertHitRecord,
   type IncomingAlert,
 } from "./live/alerts";
-import type { LiveGlobe, FocusDetails, GlobeState, LinkInfo } from "./globe/runtime";
+import type { LiveGlobe, FocusDetails, GlobeState, HoveredCluster, LinkInfo } from "./globe/runtime";
 import type {
   ConnectionState,
   SourceHealth,
@@ -530,6 +530,33 @@ export function App() {
   const [relationVersion, setRelationVersion] = createSignal(0);
   const [pendingLinks, setPendingLinks] = createSignal(0);
   const [arrivalHover, setArrivalHover] = createSignal<string | null>(null);
+  const [hoveredCluster, setHoveredCluster] = createSignal<HoveredCluster | null>(null);
+  let hoverCardInside = false;
+  let hoverCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearHoverCloseTimer = (): void => {
+    if (hoverCloseTimer !== null) {
+      clearTimeout(hoverCloseTimer);
+      hoverCloseTimer = null;
+    }
+  };
+  const handleClusterHover = (next: HoveredCluster | null): void => {
+    if (next) {
+      clearHoverCloseTimer();
+      setHoveredCluster(next);
+      return;
+    }
+    if (hoverCardInside) return;
+    clearHoverCloseTimer();
+    hoverCloseTimer = setTimeout(() => {
+      hoverCloseTimer = null;
+      if (!hoverCardInside) setHoveredCluster(null);
+    }, 260);
+  };
+  const dismissHoveredCluster = (): void => {
+    hoverCardInside = false;
+    clearHoverCloseTimer();
+    setHoveredCluster(null);
+  };
   const [expandedCoverage, setExpandedCoverage] = createSignal(new Set<string>());
   const pairKey = (link: Link): string => JSON.stringify([link.a, link.b].sort());
   const relationContext = (
@@ -752,6 +779,14 @@ export function App() {
   const linkCount = createMemo(() => globe().linkCount);
   const topStories = createMemo(() => globe().topStories.slice(0, 6));
   const selectedItem = createMemo(() => wireRows().find((item) => item.key === selectedArticle()));
+  const wireByStoryId = createMemo(() => {
+    const map = new Map<string, WireItem>();
+    for (const item of wireRows()) {
+      const id = item.row.storyId;
+      if (id && !map.has(id)) map.set(id, item);
+    }
+    return map;
+  });
   const activeFilterCount = createMemo(() => {
     const value = filters();
     return (
@@ -1177,7 +1212,7 @@ export function App() {
 
   const enqueueWire = (rows: WireRow[], hydrated = false): void => {
     let added = 0;
-    let chimeCategory: number | null = null;
+    const chimeCategories: number[] = [];
     const updates: Array<{ key: string; row: WireRow }> = [];
     const removals: string[] = [];
     for (const row of rows) {
@@ -1244,7 +1279,7 @@ export function App() {
         // can no longer be exact. Identity is separate and stays intact.
         setWireOverflow(true);
       }
-      if (chimeCategory === null) chimeCategory = row.category ?? 0;
+      if (!hydrated) chimeCategories.push(row.category ?? 0);
       added++;
     }
     if (removals.length > 0) {
@@ -1262,8 +1297,8 @@ export function App() {
         }),
       );
     }
-    if (!hydrated && added > 0 && chimeCategory !== null) {
-      newsChime.play(chimeCategory);
+    if (!hydrated && chimeCategories.length > 0) {
+      for (const cat of chimeCategories) newsChime.play(cat);
     }
     if (added > 0 && paused()) {
       setPendingNew((count) => count + added);
@@ -1851,6 +1886,7 @@ export function App() {
   };
 
   const openLink = (link: LinkInfo): void => {
+    dismissHoveredCluster();
     setSelectedLink(link);
     setLinkReported(false);
     setLinkWhyCached(false);
@@ -2049,6 +2085,7 @@ export function App() {
       if (disposed) return;
       liveGlobe = new LiveGlobe(mapContainer, {
         onArrivalHover: setArrivalHover,
+        onClusterHover: handleClusterHover,
         onState: setGlobe,
         onFocus: createFocusHandler<FocusDetails>(setFocus, (details) => {
           if (details) {
@@ -2243,6 +2280,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onTimeVisibility);
       disposed = true;
       loadAbort.abort();
+      clearHoverCloseTimer();
       if (workerFrameHandle !== null) cancelAnimationFrame(workerFrameHandle);
       worker?.terminate();
       worker = null;
@@ -2709,8 +2747,16 @@ export function App() {
           <button
             class={`ibtn chime-btn${soundMuted() ? " muted" : ""}`}
             aria-pressed={!soundMuted()}
-            title={soundMuted() ? "News chime muted — click to enable" : "News chime on — click to mute"}
-            aria-label={soundMuted() ? "Unmute news arrival chime" : "Mute news arrival chime"}
+            title={
+              soundMuted()
+                ? "Subtle submarine arrival sonar muted — click to enable"
+                : "Subtle submarine arrival sonar on — click to mute"
+            }
+            aria-label={
+              soundMuted()
+                ? "Unmute subtle submarine arrival sonar"
+                : "Mute subtle submarine arrival sonar"
+            }
             onClick={() => {
               const nextMuted = !soundMuted();
               setSoundMuted(nextMuted);
@@ -3809,6 +3855,141 @@ export function App() {
             </span>
             <span class="rel-legend-hint">Click any arc to describe</span>
           </div>
+        </Show>
+        <Show when={!selectedLink() && hoveredCluster()}>
+          {(hover) => {
+            const cardStyle = () => {
+              const h = hover();
+              const pad = 14;
+              const vw = Math.max(320, h.viewportWidth || 960);
+              const vh = Math.max(320, h.viewportHeight || 640);
+              const width = Math.min(376, Math.max(264, vw - pad * 2));
+              const offset = Math.max(18, h.cluster.radiusPx + 14);
+              const fitsRight = h.screenX + offset + width + pad <= vw;
+              const rawLeft = fitsRight ? h.screenX + offset : h.screenX - offset - width;
+              const left = Math.max(pad, Math.min(vw - width - pad, rawLeft));
+              const estHeight = Math.min(410, 118 + h.cluster.stories.length * 84);
+              const rawTop = h.screenY - Math.min(72, estHeight * 0.25);
+              const top = Math.max(60, Math.min(vh - estHeight - pad, rawTop));
+              return `left:${Math.round(left)}px;top:${Math.round(top)}px;width:${Math.round(width)}px;--hc-c:${h.cluster.color}`;
+            };
+            return (
+              <div
+                class="globe-hover-card glass"
+                style={cardStyle()}
+                role="region"
+                aria-label={`News around ${hover().cluster.label}`}
+                onMouseEnter={() => {
+                  hoverCardInside = true;
+                  clearHoverCloseTimer();
+                }}
+                onMouseLeave={() => {
+                  hoverCardInside = false;
+                  clearHoverCloseTimer();
+                  hoverCloseTimer = setTimeout(() => {
+                    hoverCloseTimer = null;
+                    if (!hoverCardInside) setHoveredCluster(null);
+                  }, 180);
+                }}
+              >
+                <div class="hc-head">
+                  <div class="hc-place-row">
+                    <span class="hc-dot" style={`background:${hover().cluster.color}`} />
+                    <strong class="hc-place">{hover().cluster.label}</strong>
+                    <span class="hc-count">
+                      {hover().cluster.count}{" "}
+                      {hover().cluster.count === 1 ? "story" : "stories"}
+                    </span>
+                  </div>
+                  <Show when={hover().cluster.canSplitOnZoom}>
+                    <button
+                      class="hc-zoom-btn"
+                      onClick={() => {
+                        const target = hover().cluster;
+                        dismissHoveredCluster();
+                        liveGlobe?.zoomToCluster(target);
+                      }}
+                    >
+                      Zoom in to separate ⊕
+                    </button>
+                  </Show>
+                </div>
+                <div class="hc-list">
+                  <For each={hover().cluster.stories}>
+                    {(entry) => {
+                      const wireMatch = () => wireByStoryId().get(entry.story.id);
+                      const articleHref = () => safeArticleURL(wireMatch()?.row.url ?? "");
+                      const publisher = () =>
+                        wireMatch() ? wireSourceName(wireMatch()!.row) : "";
+                      const catHex = () => hexColor(entry.category);
+                      const updatedSec = () =>
+                        Number(entry.story.updatedAt || entry.story.firstSeen || 0);
+                      return (
+                        <div class="hc-item">
+                          <div class="hc-item-meta">
+                            <span class="hc-cat" style={`color:${catHex()}`}>
+                              <i style={`background:${catHex()}`} />
+                              {categoryLabel(entry.category)}
+                            </span>
+                            <span class="hc-meta-sep">·</span>
+                            <span>{relativeTime(updatedSec(), now())}</span>
+                            <span class="hc-meta-sep">·</span>
+                            <span>
+                              {Number(entry.story.sourceCount || 1)} {Number(entry.story.sourceCount || 1) === 1 ? "source" : "sources"}
+                            </span>
+                            <Show when={publisher()}>
+                              <span class="hc-meta-sep">·</span>
+                              <span class="hc-pub">{publisher()}</span>
+                            </Show>
+                          </div>
+                          <div class="hc-item-body">
+                            <button
+                              class="hc-title-btn"
+                              onClick={() => {
+                                dismissHoveredCluster();
+                                liveGlobe?.focusStoryId(entry.story.id);
+                              }}
+                              title="Open full story details & connections"
+                            >
+                              {entry.story.title || "Untitled story"}
+                            </button>
+                            <Show when={articleHref()}>
+                              {(href) => (
+                                <a
+                                  class="hc-ext"
+                                  href={href()}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Read original article"
+                                  aria-label={`Read original article: ${entry.story.title}`}
+                                >
+                                  ↗
+                                </a>
+                              )}
+                            </Show>
+                          </div>
+                          <div class="hc-item-place">
+                            {shortPlaceName(
+                              entry.place ||
+                                entry.story.locations[entry.story.primary]?.name ||
+                                "Global",
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+                <div class="hc-foot">
+                  {hover().cluster.canSplitOnZoom
+                    ? `Scroll to read all ${hover().cluster.count} · Zoom in to separate ${hover().cluster.distinctPlaces.length} areas`
+                    : hover().cluster.count > 1
+                      ? `Scroll to read all ${hover().cluster.count} stories · Click any headline for details`
+                      : "Click headline for full brief & connected stories"}
+                </div>
+              </div>
+            );
+          }}
         </Show>
         <Show when={selectedLink()}>
           {(link) => {

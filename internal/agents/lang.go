@@ -3,6 +3,7 @@ package agents
 import (
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/pemistahl/lingua-go"
@@ -31,6 +32,13 @@ const (
 	minimumDetectConfidence = 0.20
 	// minimumDetectMargin rejects near-ties between the top two languages.
 	minimumDetectMargin = 0.05
+
+	// Strict English-only gate thresholds used at fetcher ingress: conservative
+	// enough that English headlines containing foreign proper nouns are never
+	// falsely dropped, while genuine non-English articles are cleanly excluded.
+	strictNonEnglishMinRunes      = 16
+	strictNonEnglishMinConfidence = 0.55
+	strictNonEnglishMinMargin     = 0.15
 )
 
 var (
@@ -79,6 +87,51 @@ func resolveLanguage(declared, title, lede string) string {
 		return "und"
 	}
 	return iso
+}
+
+// isEnglishArticle reports whether an incoming article belongs in the
+// English-only ingest scope. It rejects:
+//  1. Explicit non-English feed language declarations (e.g. ja, zh, id, es).
+//  2. Headlines whose alphabetic letters are predominantly non-Latin (CJK,
+//     Japanese Kana, Hangul, Arabic, Cyrillic, Devanagari, Thai, etc.), while
+//     tolerating short bilingual masthead suffixes on English headlines.
+//  3. Latin-script articles that Lingua classifies as non-English with strong
+//     confidence and margin (catching Indonesian, Spanish, French, etc. without
+//     falsely dropping English headlines containing foreign names).
+func isEnglishArticle(declared, title, summary string) bool {
+	if tag, ok := declaredLanguage(declared); ok && tag != "en" {
+		return false
+	}
+	var latinLetters, nonLatinLetters int
+	for _, r := range title {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		if unicode.Is(unicode.Latin, r) {
+			latinLetters++
+		} else {
+			nonLatinLetters++
+		}
+	}
+	totalLetters := latinLetters + nonLatinLetters
+	if nonLatinLetters >= 3 && totalLetters > 0 && nonLatinLetters*3 >= totalLetters {
+		return false
+	}
+	text := strings.TrimSpace(strings.Join([]string{title, summary}, " "))
+	if utf8.RuneCountInString(text) < strictNonEnglishMinRunes {
+		return true
+	}
+	values := languageDetector().ComputeLanguageConfidenceValues(text)
+	if len(values) < 2 {
+		return true
+	}
+	top := values[0]
+	if top.Language() != lingua.English &&
+		top.Value() >= strictNonEnglishMinConfidence &&
+		top.Value()-values[1].Value() >= strictNonEnglishMinMargin {
+		return false
+	}
+	return true
 }
 
 // declaredLanguage validates a source-declared language tag and returns its

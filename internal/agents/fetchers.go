@@ -24,6 +24,15 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+const (
+	// GDELTDomainModeOpen accepts any domain except low-signal blocklisted
+	// sites (and always allows domains in GDELTExtraDomains).
+	GDELTDomainModeOpen = "open"
+	// GDELTDomainModeAllowlist accepts only domains on the curated allowlist
+	// plus GDELTExtraDomains.
+	GDELTDomainModeAllowlist = "allowlist"
+)
+
 // Config is the fetcher configuration owned by cmd/dor. Every flag has a
 // DOR_* fallback (see docs/conventions.md).
 type Config struct {
@@ -47,8 +56,21 @@ type Config struct {
 	GDELTFile string
 	// GDELTMaxItems caps items published per GDELT file.
 	GDELTMaxItems int
-	// GDELTExtraDomains adds to the source-quality allowlist.
+	// GDELTDomainMode selects domain filtering: "open" (default, blocklist
+	// low-signal sites) or "allowlist" (curated editorial domains only).
+	GDELTDomainMode string
+	// GDELTExtraDomains adds to the source-quality allowlist (or overrides the
+	// blocklist in "open" mode).
 	GDELTExtraDomains []string
+	// GDELTRequireLocation drops GDELT rows without GKG/export coordinates.
+	// False by default so unlocated rows still reach the wire and plotter.
+	GDELTRequireLocation bool
+	// GDELTAllowAllThemes bypasses the GDELT theme prefix filter.
+	GDELTAllowAllThemes bool
+	// GDELTPaceWindow spreads a GDELT file's kept items across this duration
+	// so the live wire streams continuously instead of bursting every 15 min.
+	// Zero disables pacing (publishes immediately).
+	GDELTPaceWindow time.Duration
 	// ReliefWebAppname enables the ReliefWeb adapter. The API rejects
 	// anonymous appnames, so it ships disabled until an approved one exists.
 	ReliefWebAppname string
@@ -65,13 +87,17 @@ type Config struct {
 // DefaultConfig returns the production defaults.
 func DefaultConfig() Config {
 	return Config{
-		SourcesFile:    "deploy/sources/sources.yaml",
-		UserAgent:      fetch.DefaultUserAgent,
-		RSSShards:      3,
-		RSSShard:       -1,
-		RSSConcurrency: 8,
-		GDELTFile:      "gkg",
-		GDELTMaxItems:  300,
+		SourcesFile:          "deploy/sources/sources.yaml",
+		UserAgent:            fetch.DefaultUserAgent,
+		RSSShards:            3,
+		RSSShard:             -1,
+		RSSConcurrency:       8,
+		GDELTFile:            "gkg",
+		GDELTMaxItems:        1500,
+		GDELTDomainMode:      GDELTDomainModeOpen,
+		GDELTRequireLocation: false,
+		GDELTAllowAllThemes:  false,
+		GDELTPaceWindow:      14 * time.Minute,
 	}
 }
 
@@ -113,7 +139,19 @@ func newFetcherRuntime(ctx context.Context, b *bus.Bus, metrics *Metrics, log *s
 		cfg.GDELTFile = "gkg"
 	}
 	if cfg.GDELTMaxItems <= 0 {
-		cfg.GDELTMaxItems = 300
+		cfg.GDELTMaxItems = 1500
+	}
+	cfg.GDELTDomainMode = strings.ToLower(strings.TrimSpace(cfg.GDELTDomainMode))
+	switch cfg.GDELTDomainMode {
+	case "", GDELTDomainModeOpen:
+		cfg.GDELTDomainMode = GDELTDomainModeOpen
+	case GDELTDomainModeAllowlist:
+	default:
+		return nil, fmt.Errorf("fetchers: unknown gdelt domain mode %q (want %q or %q)",
+			cfg.GDELTDomainMode, GDELTDomainModeOpen, GDELTDomainModeAllowlist)
+	}
+	if cfg.GDELTPaceWindow < 0 {
+		cfg.GDELTPaceWindow = 0
 	}
 	now := cfg.Now
 	if now == nil {

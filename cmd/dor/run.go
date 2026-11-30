@@ -52,16 +52,20 @@ type config struct {
 	provision       bool
 	shutdownTimeout time.Duration
 
-	sourcesFile       string
-	recordDir         string
-	httpUserAgent     string
-	rssShards         int
-	rssShard          int
-	rssConcurrency    int
-	gdeltFile         string
-	gdeltMaxItems     int
-	gdeltExtraDomains string
-	reliefWebAppname  string
+	sourcesFile          string
+	recordDir            string
+	httpUserAgent        string
+	rssShards            int
+	rssShard             int
+	rssConcurrency       int
+	gdeltFile            string
+	gdeltMaxItems        int
+	gdeltDomainMode      string
+	gdeltExtraDomains    string
+	gdeltRequireLocation bool
+	gdeltAllowAllThemes  bool
+	gdeltPaceWindow      time.Duration
+	reliefWebAppname     string
 
 	dbURL      string
 	dbMaxConns int
@@ -128,16 +132,20 @@ func runOnce(args []string) (resultErr error) {
 		provision:       envBoolOr("DOR_PROVISION", false),
 		shutdownTimeout: envDurationOr("DOR_SHUTDOWN_TIMEOUT", 45*time.Second),
 
-		sourcesFile:       envOr("DOR_SOURCES_FILE", "deploy/sources/sources.yaml"),
-		recordDir:         envOr("DOR_RECORD_DIR", ""),
-		httpUserAgent:     envOr("DOR_HTTP_USER_AGENT", ""),
-		rssShards:         envIntOr("DOR_RSS_SHARDS", 3),
-		rssShard:          envIntOr("DOR_RSS_SHARD", -1),
-		rssConcurrency:    envIntOr("DOR_RSS_CONCURRENCY", 8),
-		gdeltFile:         envOr("DOR_GDELT_FILE", "gkg"),
-		gdeltMaxItems:     envIntOr("DOR_GDELT_MAX_ITEMS", 300),
-		gdeltExtraDomains: envOr("DOR_GDELT_EXTRA_DOMAINS", ""),
-		reliefWebAppname:  envOr("DOR_RELIEFWEB_APPNAME", ""),
+		sourcesFile:          envOr("DOR_SOURCES_FILE", "deploy/sources/sources.yaml"),
+		recordDir:            envOr("DOR_RECORD_DIR", ""),
+		httpUserAgent:        envOr("DOR_HTTP_USER_AGENT", ""),
+		rssShards:            envIntOr("DOR_RSS_SHARDS", 3),
+		rssShard:             envIntOr("DOR_RSS_SHARD", -1),
+		rssConcurrency:       envIntOr("DOR_RSS_CONCURRENCY", 8),
+		gdeltFile:            envOr("DOR_GDELT_FILE", "gkg"),
+		gdeltMaxItems:        envIntOr("DOR_GDELT_MAX_ITEMS", 1500),
+		gdeltDomainMode:      envOr("DOR_GDELT_DOMAIN_MODE", agents.GDELTDomainModeOpen),
+		gdeltExtraDomains:    envOr("DOR_GDELT_EXTRA_DOMAINS", ""),
+		gdeltRequireLocation: envBoolOr("DOR_GDELT_REQUIRE_LOCATION", false),
+		gdeltAllowAllThemes:  envBoolOr("DOR_GDELT_ALLOW_ALL_THEMES", false),
+		gdeltPaceWindow:      envDurationOr("DOR_GDELT_PACE_WINDOW", 14*time.Minute),
+		reliefWebAppname:     envOr("DOR_RELIEFWEB_APPNAME", ""),
 
 		dbURL:      envOr("DOR_DATABASE_URL", "postgres://dor:dor@127.0.0.1:5433/dor?sslmode=disable"),
 		dbMaxConns: envIntOr("DOR_DB_MAX_CONNECTIONS", 10),
@@ -200,7 +208,11 @@ func runOnce(args []string) (resultErr error) {
 	fs.IntVar(&cfg.rssConcurrency, "rss-concurrency", cfg.rssConcurrency, "concurrent fetches per RSS shard")
 	fs.StringVar(&cfg.gdeltFile, "gdelt-file", cfg.gdeltFile, "GDELT file family: gkg or export")
 	fs.IntVar(&cfg.gdeltMaxItems, "gdelt-max-items", cfg.gdeltMaxItems, "cap items published per GDELT file")
-	fs.StringVar(&cfg.gdeltExtraDomains, "gdelt-extra-domains", cfg.gdeltExtraDomains, "comma-separated extra domains for the GDELT allowlist")
+	fs.StringVar(&cfg.gdeltDomainMode, "gdelt-domain-mode", cfg.gdeltDomainMode, "GDELT domain filter mode: open (blocklist low-signal sites) or allowlist")
+	fs.StringVar(&cfg.gdeltExtraDomains, "gdelt-extra-domains", cfg.gdeltExtraDomains, "comma-separated extra domains allowed by GDELT (overrides blocklist in open mode)")
+	fs.BoolVar(&cfg.gdeltRequireLocation, "gdelt-require-location", cfg.gdeltRequireLocation, "drop GDELT rows without GKG/export coordinates")
+	fs.BoolVar(&cfg.gdeltAllowAllThemes, "gdelt-allow-all-themes", cfg.gdeltAllowAllThemes, "bypass the GDELT theme filter")
+	fs.DurationVar(&cfg.gdeltPaceWindow, "gdelt-pace-window", cfg.gdeltPaceWindow, "drip-pace a GDELT file across this window (0 disables pacing)")
 	fs.StringVar(&cfg.reliefWebAppname, "reliefweb-appname", cfg.reliefWebAppname, "approved ReliefWeb appname (empty keeps the adapter disabled)")
 
 	fs.StringVar(&cfg.dbURL, "db-url", cfg.dbURL, "Postgres URL; empty or off disables durable writes")
@@ -246,6 +258,12 @@ func runOnce(args []string) (resultErr error) {
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.gdeltDomainMode)) {
+	case "", agents.GDELTDomainModeOpen, agents.GDELTDomainModeAllowlist:
+	default:
+		return fmt.Errorf("invalid --gdelt-domain-mode %q: want %q or %q",
+			cfg.gdeltDomainMode, agents.GDELTDomainModeOpen, agents.GDELTDomainModeAllowlist)
 	}
 
 	logger, err := newLogger(cfg.logLevel)
@@ -332,17 +350,21 @@ func runOnce(args []string) (resultErr error) {
 	}
 
 	fetchConfig := agents.Config{
-		SourcesFile:       cfg.sourcesFile,
-		Recorder:          recorder,
-		UserAgent:         cfg.httpUserAgent,
-		RSSShards:         cfg.rssShards,
-		RSSShard:          cfg.rssShard,
-		RSSConcurrency:    cfg.rssConcurrency,
-		GDELTFile:         cfg.gdeltFile,
-		GDELTMaxItems:     cfg.gdeltMaxItems,
-		GDELTExtraDomains: splitList(cfg.gdeltExtraDomains),
-		ReliefWebAppname:  cfg.reliefWebAppname,
-		FetchMetrics:      fetchMetrics,
+		SourcesFile:          cfg.sourcesFile,
+		Recorder:             recorder,
+		UserAgent:            cfg.httpUserAgent,
+		RSSShards:            cfg.rssShards,
+		RSSShard:             cfg.rssShard,
+		RSSConcurrency:       cfg.rssConcurrency,
+		GDELTFile:            cfg.gdeltFile,
+		GDELTMaxItems:        cfg.gdeltMaxItems,
+		GDELTDomainMode:      cfg.gdeltDomainMode,
+		GDELTExtraDomains:    splitList(cfg.gdeltExtraDomains),
+		GDELTRequireLocation: cfg.gdeltRequireLocation,
+		GDELTAllowAllThemes:  cfg.gdeltAllowAllThemes,
+		GDELTPaceWindow:      cfg.gdeltPaceWindow,
+		ReliefWebAppname:     cfg.reliefWebAppname,
+		FetchMetrics:         fetchMetrics,
 	}
 
 	var dbStore *store.Store

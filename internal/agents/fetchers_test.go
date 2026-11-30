@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -178,6 +179,17 @@ func TestBuiltinsRegisterFetchers(t *testing.T) {
 	}
 }
 
+func TestNewFetcherRuntimeRejectsUnknownGDELTDomainMode(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	cfg := DefaultConfig()
+	cfg.SourcesFile = shippedSources
+	cfg.GDELTDomainMode = "bogus"
+	if _, err := newFetcherRuntime(context.Background(), b, NewMetrics(), testLogger(), cfg); err == nil {
+		t.Fatal("expected error for unknown GDELT domain mode")
+	}
+}
+
 // ---------- feed runtime tests ----------
 
 // stepClock advances one hour on every call. The scheduler computes its sleep
@@ -197,6 +209,7 @@ func newTestRuntime(t *testing.T, b *bus.Bus, clock func() time.Time, httpTimeou
 	cfg := DefaultConfig()
 	cfg.SourcesFile = shippedSources
 	cfg.RSSConcurrency = 2
+	cfg.GDELTPaceWindow = 0
 	cfg.Now = clock
 	rt, err := newFetcherRuntime(context.Background(), b, NewMetrics(), testLogger(), cfg)
 	if err != nil {
@@ -707,10 +720,12 @@ func TestProcessGDELTFileFiltersAndPublishes(t *testing.T) {
 	var srv *httptest.Server
 	mux.HandleFunc("/file.zip", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(gdeltZip(t,
-			gkgRow(srv.URL+"/kept", "jpost.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/kept-located", "jpost.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/kept-located", "jpost.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"), // intra-file dup
+			gkgRow(srv.URL+"/kept-broad-theme", "localpaper.example", "GENERAL_GOVERNMENT,5", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/kept-unlocated", "jpost.com", "PROTEST,12", ""),
 			gkgRow(srv.URL+"/no-theme", "jpost.com", "TAX_FNCACT,1", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
-			gkgRow(srv.URL+"/no-domain", "boredpanda.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
-			gkgRow(srv.URL+"/no-place", "jpost.com", "PROTEST,12", ""),
+			gkgRow(srv.URL+"/blocked-domain", "www.boredpanda.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
 		))
 	})
 	srv = httptest.NewServer(mux)
@@ -723,27 +738,291 @@ func TestProcessGDELTFileFiltersAndPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatalf("published %d, want only the allowlisted, themed, located row", n)
+	if n != 3 {
+		t.Fatalf("published %d, want 3 (located + broad-theme open-domain + unlocated)", n)
 	}
-	if got := subjectCount(t, b, bus.SubjectArticleRaw); got != 1 {
-		t.Fatalf("article.raw has %d messages, want 1", got)
+	if got := subjectCount(t, b, bus.SubjectArticleRaw); got != 3 {
+		t.Fatalf("article.raw has %d messages, want 3", got)
 	}
-	// A second pass must publish nothing: the seen set holds the URL.
+	// A second pass must publish nothing: the seen set holds the URLs.
 	if n, err := rt.processGDELTFile(context.Background(), out, src, srv.URL+"/file.zip", seen, time.Now(), 100); err != nil || n != 0 {
 		t.Fatalf("second pass = %d, %v", n, err)
 	}
-	// The title comes from the GKG PAGE_TITLE extras.
 	frames := readStream(t, b, bus.SubjectArticleRaw)
-	if len(frames) != 1 {
+	if len(frames) != 3 {
 		t.Fatalf("frames = %d", len(frames))
 	}
-	var raw dorv1.RawArticle
-	if err := proto.Unmarshal(frames[0], &raw); err != nil {
+	byURL := map[string]*dorv1.RawArticle{}
+	for _, f := range frames {
+		raw := new(dorv1.RawArticle)
+		if err := proto.Unmarshal(f, raw); err != nil {
+			t.Fatal(err)
+		}
+		byURL[raw.Url] = raw
+	}
+	located := byURL[srv.URL+"/kept-located"]
+	if located == nil || located.Title != "Page title from GKG" || !located.Hints.GetLocated() || located.Hints.GetPlace() != "Oslo, Norway" || located.Kind != dorv1.SourceKind_SOURCE_KIND_GDELT || !located.Burst {
+		t.Errorf("located raw = %+v", located)
+	}
+	unlocated := byURL[srv.URL+"/kept-unlocated"]
+	if unlocated == nil || unlocated.Hints.GetLocated() || unlocated.Hints.GetLat() != 0 || unlocated.Hints.GetLon() != 0 || unlocated.Hints.GetPlace() != "" {
+		t.Errorf("unlocated raw hints must mark Located=false with zero coords: %+v", unlocated)
+	}
+	if byURL[srv.URL+"/kept-broad-theme"] == nil {
+		t.Error("expected open-domain broadened-theme row to be published")
+	}
+}
+
+func TestProcessGDELTFileStrictAllowlistAndRequireLocation(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	rt := newTestRuntime(t, b, time.Now, 2*time.Second)
+	rt.cfg.GDELTDomainMode = GDELTDomainModeAllowlist
+	rt.cfg.GDELTRequireLocation = true
+	rt.cfg.GDELTExtraDomains = []string{"customwire.example"}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("User-agent: *\nAllow: /\n")) })
+	var srv *httptest.Server
+	mux.HandleFunc("/file.zip", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(gdeltZip(t,
+			gkgRow(srv.URL+"/allowlisted", "jpost.com", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/extra", "news.customwire.example", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/unlisted", "localpaper.example", "PROTEST,12", "4#Oslo, Norway#NO#NO12#59.9#10.7#-1"),
+			gkgRow(srv.URL+"/unlocated", "jpost.com", "PROTEST,12", ""),
+		))
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	out := testEmitter(t, rt)
+	src := sources.Source{ID: "gdelt-strict", Kind: sources.KindGDELT, URL: srv.URL + "/lastupdate.txt", Enabled: true, TermsOK: true}
+	n, err := rt.processGDELTFile(context.Background(), out, src, srv.URL+"/file.zip", newSeenSet(100, 48*time.Hour), time.Now(), 100)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if raw.Title != "Page title from GKG" || raw.Hints.GetPlace() != "Oslo, Norway" || raw.Kind != dorv1.SourceKind_SOURCE_KIND_GDELT || !raw.Burst {
-		t.Errorf("raw title=%q place=%q kind=%v burst=%v", raw.Title, raw.Hints.GetPlace(), raw.Kind, raw.Burst)
+	if n != 2 {
+		t.Fatalf("published %d, want 2 (allowlisted + extra, dropping unlisted and unlocated)", n)
+	}
+}
+
+func TestProcessGDELTFileAllowAllThemesAndBlocklistOverride(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	rt := newTestRuntime(t, b, time.Now, 2*time.Second)
+	rt.cfg.GDELTAllowAllThemes = true
+	rt.cfg.GDELTExtraDomains = []string{"boredpanda.com"}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("User-agent: *\nAllow: /\n")) })
+	var srv *httptest.Server
+	mux.HandleFunc("/file.zip", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(gdeltZip(t,
+			gkgRow(srv.URL+"/unthemed", "jpost.com", "TAX_FNCACT,1", ""),
+			gkgRow(srv.URL+"/override", "www.boredpanda.com", "TAX_FNCACT,1", ""),
+			gkgRow(srv.URL+"/still-blocked", "reddit.com", "PROTEST,12", ""),
+		))
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	out := testEmitter(t, rt)
+	src := sources.Source{ID: "gdelt-all", Kind: sources.KindGDELT, URL: srv.URL + "/lastupdate.txt", Enabled: true, TermsOK: true}
+	n, err := rt.processGDELTFile(context.Background(), out, src, srv.URL+"/file.zip", newSeenSet(100, 48*time.Hour), time.Now(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("published %d, want 2 (unthemed + blocklist override, dropping reddit.com)", n)
+	}
+}
+
+func TestInterleaveGDELTByDomain(t *testing.T) {
+	items := []fetch.GDELTItem{
+		{URL: "a1", Domain: "alpha.com"},
+		{URL: "a2", Domain: "alpha.com"},
+		{URL: "a3", Domain: "alpha.com"},
+		{URL: "b1", Domain: "beta.com"},
+		{URL: "b2", Domain: "beta.com"},
+		{URL: "c1", Domain: "gamma.com"},
+	}
+	got := interleaveGDELTByDomain(items)
+	want := []string{"a1", "b1", "c1", "a2", "b2", "a3"}
+	if len(got) != len(want) {
+		t.Fatalf("len = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].URL != want[i] {
+			t.Fatalf("pos %d: got %q, want %q (full=%v)", i, got[i].URL, want[i], got)
+		}
+	}
+}
+
+func TestGDELTGCSFallbackURL(t *testing.T) {
+	got, ok := gdeltGCSFallbackURL("https://data.gdeltproject.org/gdeltv2/20261130004500.gkg.csv.zip")
+	if !ok || got != "https://storage.googleapis.com/data.gdeltproject.org/gdeltv2/20261130004500.gkg.csv.zip" {
+		t.Fatalf("gdeltGCSFallbackURL = %q, %v", got, ok)
+	}
+	if _, ok := gdeltGCSFallbackURL("https://example.test/file.zip"); ok {
+		t.Fatal("non-gdelt host must not rewrite to gcs")
+	}
+}
+
+func TestEffectiveGDELTPaceWindow(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 5, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		configured time.Duration
+		fileURL    string
+		want       time.Duration
+	}{
+		{
+			name:       "disabled stays zero",
+			configured: 0,
+			fileURL:    "https://data.gdeltproject.org/gdeltv2/20261130120000.gkg.csv.zip",
+			want:       0,
+		},
+		{
+			name:       "clamps to remaining slot minus margin",
+			configured: 14 * time.Minute,
+			fileURL:    "https://data.gdeltproject.org/gdeltv2/20261130120000.gkg.csv.zip",
+			want:       9*time.Minute + 30*time.Second,
+		},
+		{
+			name:       "respects smaller configured window",
+			configured: 5 * time.Minute,
+			fileURL:    "https://data.gdeltproject.org/gdeltv2/20261130120000.gkg.csv.zip",
+			want:       5 * time.Minute,
+		},
+		{
+			name:       "overdue live file flushes immediately",
+			configured: 14 * time.Minute,
+			fileURL:    "https://data.gdeltproject.org/gdeltv2/20261130114500.gkg.csv.zip",
+			want:       0,
+		},
+		{
+			name:       "non-timestamped URL uses configured window",
+			configured: 100 * time.Millisecond,
+			fileURL:    "http://127.0.0.1/file.zip",
+			want:       100 * time.Millisecond,
+		},
+		{
+			name:       "historical timestamp ignores clamping",
+			configured: 100 * time.Millisecond,
+			fileURL:    "https://data.gdeltproject.org/gdeltv2/20261121050000.gkg.csv.zip",
+			want:       100 * time.Millisecond,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := effectiveGDELTPaceWindow(tt.configured, tt.fileURL, now); got != tt.want {
+				t.Errorf("effectiveGDELTPaceWindow(%v, %q) = %v, want %v", tt.configured, tt.fileURL, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessGDELTFileDripPacingAndCancel(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	rt := newTestRuntime(t, b, time.Now, 2*time.Second)
+	rt.cfg.GDELTPaceWindow = 90 * time.Millisecond
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("User-agent: *\nAllow: /\n")) })
+	var srv *httptest.Server
+	mux.HandleFunc("/file.zip", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(gdeltZip(t,
+			gkgRow(srv.URL+"/1", "a.example", "PROTEST,1", ""),
+			gkgRow(srv.URL+"/2", "b.example", "PROTEST,1", ""),
+			gkgRow(srv.URL+"/3", "c.example", "PROTEST,1", ""),
+			gkgRow(srv.URL+"/4", "d.example", "PROTEST,1", ""),
+		))
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	out := testEmitter(t, rt)
+	src := sources.Source{ID: "gdelt-pace", Kind: sources.KindGDELT, URL: srv.URL + "/lastupdate.txt", Enabled: true, TermsOK: true}
+	start := time.Now()
+	n, err := rt.processGDELTFile(context.Background(), out, src, srv.URL+"/file.zip", newSeenSet(100, 48*time.Hour), start, 100)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 4 {
+		t.Fatalf("published %d, want 4", n)
+	}
+	if elapsed < 70*time.Millisecond {
+		t.Fatalf("drip completed too quickly (%v), expected >= 70ms across 90ms window", elapsed)
+	}
+
+	// Cancellation mid-drip must stop promptly and return context error.
+	rt.cfg.GDELTPaceWindow = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	cancelStart := time.Now()
+	n2, err := rt.processGDELTFile(ctx, out, src, srv.URL+"/file.zip", newSeenSet(100, 48*time.Hour), cancelStart, 100)
+	// First pass already wrote those URLs to seenKV; test with a fresh bus for cancel.
+	_ = n2
+	if err != nil {
+		t.Fatalf("already-seen batch should skip quickly, got %v", err)
+	}
+
+	b2 := testBus(t, t.TempDir())
+	defer b2.Close()
+	rt2 := newTestRuntime(t, b2, time.Now, 2*time.Second)
+	rt2.cfg.GDELTPaceWindow = 5 * time.Second
+	out2 := testEmitter(t, rt2)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel2()
+	cStart := time.Now()
+	published, err := rt2.processGDELTFile(ctx2, out2, src, srv.URL+"/file.zip", newSeenSet(100, 48*time.Hour), cStart, 100)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded mid-drip, got err=%v published=%d", err, published)
+	}
+	if published < 1 || published >= 4 {
+		t.Fatalf("published %d before cancel, want partial batch (1..3)", published)
+	}
+	if since := time.Since(cStart); since > time.Second {
+		t.Fatalf("cancel took too long: %v", since)
+	}
+}
+
+func TestProcessGDELTFileBackpressureMidDrip(t *testing.T) {
+	b := testBus(t, t.TempDir())
+	defer b.Close()
+	rt := newTestRuntime(t, b, time.Now, 2*time.Second)
+	rt.cfg.GDELTPaceWindow = 120 * time.Millisecond
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("User-agent: *\nAllow: /\n")) })
+	var srv *httptest.Server
+	mux.HandleFunc("/file.zip", func(w http.ResponseWriter, r *http.Request) {
+		rows := make([][]string, 0, gdeltReducedItems+10)
+		for i := 0; i < gdeltReducedItems+10; i++ {
+			rows = append(rows, gkgRow(fmt.Sprintf("%s/item-%d", srv.URL, i), fmt.Sprintf("d%d.example", i%5), "PROTEST,1", ""))
+		}
+		_, _ = w.Write(gdeltZip(t, rows...))
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Trigger level-1 backpressure shortly after pacing begins; the drip must
+	// stop once published reaches gdeltReducedItems.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		rt.gdelt.setLevel(1)
+	}()
+
+	out := testEmitter(t, rt)
+	src := sources.Source{ID: "gdelt-bp", Kind: sources.KindGDELT, URL: srv.URL + "/lastupdate.txt", Enabled: true, TermsOK: true}
+	n, err := rt.processGDELTFile(context.Background(), out, src, srv.URL+"/file.zip", newSeenSet(200, 48*time.Hour), time.Now(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n > gdeltReducedItems {
+		t.Fatalf("published %d under level-1 backpressure, want <= %d", n, gdeltReducedItems)
 	}
 }
 

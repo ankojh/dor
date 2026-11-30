@@ -140,25 +140,35 @@ disabled.
 The GDELT agent polls `lastupdate.txt` every minute and downloads a new file
 when the published name changes. The default family is **GKG** (document-centric
 and carrying themes plus locations); `--gdelt-file=export` switches to the
-event-centric export files. A file is kept only when all three filters pass:
+event-centric export files. Filtering is configurable via flags/`DOR_GDELT_*`:
 
-1. the domain is on the source-quality allowlist
-   (`internal/agents/gdelt_domains.go`, extend with `--gdelt-extra-domains`);
-2. the row has a usable coordinate;
-3. a theme starts with an entry in the relevant-theme allowlist
-   (`ARMEDCONFLICT`, `NATURAL_DISASTER`, `PROTEST`, `ECON_`, ...). In export
-   mode there are no GKG themes, so the CAMEO event root is mapped onto the
-   same list (14 protest; 13/15/16/17 military; 18/19/20 armed conflict) and a
-   raw `CAMEO_ROOT_*` theme is kept alongside it.
+1. **Domains (`--gdelt-domain-mode`):** defaults to `open`, which accepts any
+   domain except low-signal blocklisted sites (`defaultGDELTBlockedDomains` in
+   `internal/agents/gdelt_domains.go`; `--gdelt-extra-domains` overrides the
+   blocklist). Setting `--gdelt-domain-mode=allowlist` restricts ingest to the
+   curated allowlist (`defaultGDELTDomains`) plus `--gdelt-extra-domains`.
+2. **Location (`--gdelt-require-location`):** `false` by default so unlocated
+   rows still reach the wire and plotter (with `hints.located=false`); set to
+   `true` to drop rows without GKG/export coordinates.
+3. **Themes (`--gdelt-allow-all-themes`):** by default a row is kept when any
+   theme starts with an entry in the broadened hard-news theme list
+   (`ARMEDCONFLICT`, `NATURAL_DISASTER`, `PROTEST`, `GENERAL_GOVERNMENT`,
+   `ECON_`, `HEALTH_`, `TECH_`, ...). In export mode there are no GKG themes,
+   so the CAMEO event root is mapped onto the same list (14 protest;
+   13/15/16/17 military; 18/19/20 armed conflict) and a raw `CAMEO_ROOT_*` theme
+   is kept alongside it. Set `--gdelt-allow-all-themes=true` to bypass theme
+   filtering.
 
-Each kept row becomes one `RawArticle` with `burst: true`, the GDELT
-coordinates, precision, place name, themes and record id as hints. GDELT's
-location country code is FIPS 10-4 (`BG` is Bangladesh, not Bulgaria), so it is
-deliberately **not** copied into `hints.country`, which is reserved for ISO
-codes; the full place name travels in `hints.place`. `--gdelt-max-items`
-caps a file (300 by default) so a single burst cannot flood the wire. GDELT is
-its own agent with its own goroutine: an outage backs off and retries the next
-file without touching RSS.
+Kept candidates are interleaved round-robin by domain before capping at
+`--gdelt-max-items` (1500 by default) and drip-paced across
+`--gdelt-pace-window` (14m by default, clamped to the remaining 15-minute
+GDELT slot minus 30s; `0` disables pacing). Each row becomes one `RawArticle`
+with `burst: true` and its available location, theme and record id hints.
+GDELT's location country code is FIPS 10-4 (`BG` is Bangladesh, not Bulgaria),
+so it is deliberately **not** copied into `hints.country`, which is reserved
+for ISO codes; the full place name travels in `hints.place`. GDELT is its own
+agent with its own goroutine: an outage backs off and retries the next file
+without touching RSS, and Supervisor backpressure can trim or pause mid-drip.
 
 ## Hazards
 

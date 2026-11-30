@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,14 @@ const GDELTAgentName = "gdelt"
 // gdeltMaxCSVBytes bounds the uncompressed CSV so a malformed or hostile zip
 // cannot exhaust memory.
 const gdeltMaxCSVBytes = 128 << 20
+
+const (
+	// gdeltSlotDuration is the cadence at which GDELT 2.0 publishes new files.
+	gdeltSlotDuration = 15 * time.Minute
+	// gdeltPaceMargin leaves headroom before the next 15-minute file arrives
+	// so drip-pacing does not drift across file boundaries.
+	gdeltPaceMargin = 30 * time.Second
+)
 
 // NewGDELTFetcher builds the GDELT 2.0 fetcher agent. It is a separate agent
 // with its own goroutine and HTTP client path, so a GDELT outage can never
@@ -129,7 +139,7 @@ func (r *fetcherRuntime) produceGDELT(ctx context.Context, out *Emitter) error {
 	if rec, ok := r.restoreHealth(ctx, src.ID); ok {
 		lastFile = rec.LastFile
 	}
-	seen := newSeenSet(4000, 48*time.Hour)
+	seen := newSeenSet(8192, 48*time.Hour)
 	cond := fetch.Conditional{}
 	first := true
 	wasQuarantined := false
@@ -185,6 +195,12 @@ func (r *fetcherRuntime) produceGDELT(ctx context.Context, out *Emitter) error {
 			}
 			items, err = r.processGDELTFile(ctx, out, src, newFile, seen, now, capItems)
 			if err != nil {
+				if ctx.Err() != nil {
+					// Shutdown interrupted mid-drip. Leave lastFile unchanged
+					// so a restart finishes only unpublished items (seenKV
+					// prevents re-publishing rows already emitted).
+					return nil
+				}
 				// GDELT lists a file in lastupdate.txt before it finishes
 				// uploading, so a 404 (or a partial zip) is transient. Never
 				// quarantine a file download; back off and read lastupdate
@@ -196,17 +212,18 @@ func (r *fetcherRuntime) produceGDELT(ctx context.Context, out *Emitter) error {
 			lastFile = newFile
 		}
 
+		endNow := r.now().UTC()
 		switch {
 		case attemptErr == nil:
-			state.OnSuccess(now, 0)
-			state.WithNext(now.Add(src.Interval()))
+			state.OnSuccess(endNow, 0)
+			state.WithNext(endNow.Add(src.Interval()))
 		case blocked:
-			state.OnBlocked(now)
+			state.OnBlocked(endNow)
 		default:
 			// GDELT publishes a name before the bytes are available, and a
 			// corrupt zip is transient too: back off, never quarantine the
 			// whole source. Its separate agent keeps RSS unaffected.
-			state.OnFailure(now, false)
+			state.OnFailure(endNow, false)
 		}
 		if attemptErr == nil {
 			// Clear stale validators when the server stops sending them.
@@ -250,6 +267,17 @@ func (r *fetcherRuntime) produceGDELT(ctx context.Context, out *Emitter) error {
 func (r *fetcherRuntime) processGDELTFile(ctx context.Context, out *Emitter, src sources.Source, fileURL string, seen *seenSet, now time.Time, capItems int) (int, error) {
 	resp, err := r.client.Get(ctx, fileURL, fetch.Conditional{}, fetch.WithMaxBytes(64<<20))
 	if err != nil {
+		var statusErr *fetch.StatusError
+		if errors.As(err, &statusErr) && statusErr.Status == http.StatusNotFound {
+			if fallbackURL, ok := gdeltGCSFallbackURL(fileURL); ok {
+				if fbResp, fbErr := r.client.Get(ctx, fallbackURL, fetch.Conditional{}, fetch.WithMaxBytes(64<<20)); fbErr == nil {
+					r.log.Info("gdelt download fell back to gcs", "file", fileURL, "fallback", fallbackURL)
+					resp, err = fbResp, nil
+				}
+			}
+		}
+	}
+	if err != nil {
 		return 0, fmt.Errorf("gdelt: download %s: %w", fileURL, err)
 	}
 	csvData, err := fetch.UnzipCSV(resp.Body, gdeltMaxCSVBytes)
@@ -266,35 +294,97 @@ func (r *fetcherRuntime) processGDELTFile(ctx context.Context, out *Emitter, src
 		return 0, err
 	}
 
-	allowDomains := append(append([]string(nil), defaultGDELTDomains...), r.cfg.GDELTExtraDomains...)
+	var allowDomains []string
+	if r.cfg.GDELTDomainMode == GDELTDomainModeAllowlist {
+		allowDomains = append(append([]string(nil), defaultGDELTDomains...), r.cfg.GDELTExtraDomains...)
+	}
 	seen.Grow(len(parsed))
-	published := 0
-	skippedNotLocated, skippedDomain, skippedTheme, skippedSeen := 0, 0, 0, 0
+
+	candidates := make([]fetch.GDELTItem, 0, len(parsed))
+	intraSeen := make(map[string]struct{}, len(parsed))
+	skippedNotLocated, skippedDomain, skippedTheme, skippedSeen, skippedCap := 0, 0, 0, 0, 0
 	for _, item := range parsed {
-		if published >= capItems {
-			break
-		}
-		if !item.Located {
+		if r.cfg.GDELTRequireLocation && !item.Located {
 			skippedNotLocated++
 			continue
 		}
-		if !fetch.DomainAllowed(item.Domain, allowDomains) {
+		if !r.gdeltDomainAllowed(item.Domain, allowDomains) {
 			skippedDomain++
 			continue
 		}
-		if !gdeltThemeAllowed(item.Themes) {
+		if !r.cfg.GDELTAllowAllThemes && !gdeltThemeAllowed(item.Themes) {
 			skippedTheme++
 			continue
 		}
-		if seen.Has(item.URL, now) {
+		if _, dup := intraSeen[item.URL]; dup || seen.Has(item.URL, now) {
 			skippedSeen++
 			continue
 		}
 		rawID := RawArticleID("gdelt", item.URL)
 		if r.seenKV.Has(ctx, rawID) {
 			seen.Add(item.URL, now)
+			intraSeen[item.URL] = struct{}{}
 			skippedSeen++
 			continue
+		}
+		intraSeen[item.URL] = struct{}{}
+		candidates = append(candidates, item)
+	}
+
+	// Interleave by domain before capping and pacing so the live wire rotates
+	// through diverse outlets instead of bunching one prolific domain.
+	candidates = interleaveGDELTByDomain(candidates)
+	if capItems < len(candidates) {
+		skippedCap = len(candidates) - capItems
+		candidates = candidates[:capItems]
+	}
+
+	paceStart := r.now()
+	paceWindow := effectiveGDELTPaceWindow(r.cfg.GDELTPaceWindow, fileURL, paceStart)
+	var step time.Duration
+	if paceWindow > 0 && len(candidates) > 1 {
+		step = paceWindow / time.Duration(len(candidates)-1)
+		r.log.Info("gdelt file pacing", "file", fileURL, "candidates", len(candidates),
+			"window", paceWindow.Round(time.Second).String(), "step", step.Round(time.Millisecond).String())
+	}
+
+	published := 0
+	for i, item := range candidates {
+		if i > 0 && step > 0 {
+			target := paceStart.Add(step * time.Duration(i))
+			if !waitUntil(ctx, r.now, target) {
+				return published, ctx.Err()
+			}
+		}
+		// Re-check Supervisor backpressure before each emitted item so a
+		// backlog detected mid-drip pauses or trims the remaining batch.
+		if !r.gdelt.wait(ctx) {
+			return published, ctx.Err()
+		}
+		effectiveCap := capItems
+		if liveCap := r.gdelt.capItems(r.cfg.GDELTMaxItems); liveCap < effectiveCap {
+			effectiveCap = liveCap
+		}
+		if published >= effectiveCap {
+			skippedCap += len(candidates) - i
+			break
+		}
+
+		publishNow := now
+		if step > 0 {
+			publishNow = r.now().UTC()
+		}
+		rawID := RawArticleID("gdelt", item.URL)
+		hints := &dorv1.RawHints{
+			Located: item.Located,
+			Themes:  item.Themes,
+			Place:   item.Place,
+			EventId: item.RecordID,
+		}
+		if item.Located {
+			hints.Lat = item.Lat
+			hints.Lon = item.Lon
+			hints.Precision = precision(item.Precision)
 		}
 		raw := &dorv1.RawArticle{
 			Id:          rawID,
@@ -304,45 +394,188 @@ func (r *fetcherRuntime) processGDELTFile(ctx context.Context, out *Emitter, src
 			Title:       gdeltTitle(item),
 			Summary:     gdeltSummary(item),
 			PublishedAt: unixOrZero(item.Published),
-			FetchedAt:   now.Unix(),
-			Hints: &dorv1.RawHints{
-				Located:   true,
-				Lat:       item.Lat,
-				Lon:       item.Lon,
-				Precision: precision(item.Precision),
-				Themes:    item.Themes,
-				Place:     item.Place,
-				EventId:   item.RecordID,
-			},
-			Burst: true,
+			FetchedAt:   publishNow.Unix(),
+			Hints:       hints,
+			Burst:       true,
 		}
 		accepted, err := r.publishRaw(ctx, out, bus.SubjectArticleRaw, raw)
 		if err != nil {
 			return published, fmt.Errorf("publish %s: %w", item.URL, err)
 		}
-		seen.Add(item.URL, now)
+		seen.Add(item.URL, publishNow)
 		if accepted {
 			r.seenKV.Add(ctx, rawID)
 			published++
 		}
 	}
-	r.log.Info("gdelt file filtered", "file", fileURL, "rows", len(parsed), "published", published,
-		"not_located", skippedNotLocated, "domain", skippedDomain, "theme", skippedTheme, "seen", skippedSeen,
+	r.log.Info("gdelt file filtered", "file", fileURL, "rows", len(parsed),
+		"candidates", len(candidates), "published", published,
+		"not_located", skippedNotLocated, "domain", skippedDomain,
+		"theme", skippedTheme, "seen", skippedSeen, "capped", skippedCap,
+		"domain_mode", r.cfg.GDELTDomainMode, "pace_window", paceWindow.Round(time.Second).String(),
 		"cap", capItems, "configured_cap", r.cfg.GDELTMaxItems, "backpressure", r.gdelt.level())
 	return published, nil
 }
 
+// gdeltGCSFallbackURL rewrites a data.gdeltproject.org URL to its backing
+// Google Cloud Storage path. Google's CDN edge in front of
+// data.gdeltproject.org can cache negative 404 responses for up to an hour
+// when a file is probed before upload finishes; reading directly from
+// storage.googleapis.com bypasses the stale negative cache.
+func gdeltGCSFallbackURL(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Hostname(), "data.gdeltproject.org") {
+		return "", false
+	}
+	u.Scheme = "https"
+	u.Host = "storage.googleapis.com"
+	u.Path = "/data.gdeltproject.org" + u.Path
+	return u.String(), true
+}
+
+func (r *fetcherRuntime) gdeltDomainAllowed(domain string, allowDomains []string) bool {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return false
+	}
+	if r.cfg.GDELTDomainMode == GDELTDomainModeAllowlist {
+		return fetch.DomainAllowed(domain, allowDomains)
+	}
+	// Open mode: allow any domain except low-signal blocklisted sites, while
+	// letting explicit GDELTExtraDomains override the blocklist.
+	if len(r.cfg.GDELTExtraDomains) > 0 && fetch.DomainAllowed(domain, r.cfg.GDELTExtraDomains) {
+		return true
+	}
+	return !fetch.DomainAllowed(domain, defaultGDELTBlockedDomains)
+}
+
+// interleaveGDELTByDomain reorders items round-robin by domain while
+// preserving original order within each domain and first-seen domain order.
+func interleaveGDELTByDomain(items []fetch.GDELTItem) []fetch.GDELTItem {
+	if len(items) <= 1 {
+		return items
+	}
+	type bucket struct {
+		items []fetch.GDELTItem
+		idx   int
+	}
+	byDomain := make(map[string]*bucket)
+	active := make([]*bucket, 0, len(items))
+	for _, item := range items {
+		key := strings.ToLower(strings.TrimSpace(item.Domain))
+		b, ok := byDomain[key]
+		if !ok {
+			b = &bucket{}
+			byDomain[key] = b
+			active = append(active, b)
+		}
+		b.items = append(b.items, item)
+	}
+	out := make([]fetch.GDELTItem, 0, len(items))
+	for len(active) > 0 {
+		next := active[:0]
+		for _, b := range active {
+			out = append(out, b.items[b.idx])
+			b.idx++
+			if b.idx < len(b.items) {
+				next = append(next, b)
+			}
+		}
+		active = next
+	}
+	return out
+}
+
+// gdeltFileTimestamp extracts the UTC publication timestamp from a standard
+// GDELT 2.0 filename like ".../20261130001500.gkg.csv.zip".
+func gdeltFileTimestamp(fileURL string) (time.Time, bool) {
+	base := fileURL
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	if i := strings.IndexAny(base, "?#"); i >= 0 {
+		base = base[:i]
+	}
+	if len(base) < 14 {
+		return time.Time{}, false
+	}
+	prefix := base[:14]
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] < '0' || prefix[i] > '9' {
+			return time.Time{}, false
+		}
+	}
+	ts, err := time.Parse("20060102150405", prefix)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts.UTC(), true
+}
+
+// effectiveGDELTPaceWindow clamps the configured pacing window to the
+// remaining time before the next 15-minute GDELT slot (minus gdeltPaceMargin)
+// when fileURL carries a recent GDELT timestamp. Overdue live files flush
+// immediately (0) so the agent does not drift across file boundaries.
+func effectiveGDELTPaceWindow(configured time.Duration, fileURL string, now time.Time) time.Duration {
+	if configured <= 0 {
+		return 0
+	}
+	fileTime, ok := gdeltFileTimestamp(fileURL)
+	if !ok {
+		return configured
+	}
+	age := now.UTC().Sub(fileTime)
+	// Ignore clearly historical/synthetic timestamps far outside a live window.
+	if age < -5*time.Minute || age > 2*time.Hour {
+		return configured
+	}
+	remaining := fileTime.Add(gdeltSlotDuration).Sub(now.UTC()) - gdeltPaceMargin
+	if remaining <= 0 {
+		return 0
+	}
+	if remaining < configured {
+		return remaining
+	}
+	return configured
+}
+
 // defaultGDELTThemes is the relevant-theme allowlist. A row is kept when any
 // theme starts with one of these prefixes, so "ECON_" keeps ECON_INFLATION and
-// "PROTEST" keeps PROTEST. It is deliberately narrower than all of GDELT.
+// "PROTEST" keeps PROTEST. It spans hard news across conflict, disasters,
+// governance, diplomacy, law, economy, health, science/tech, and climate while
+// still dropping generic taxonomy-only noise (such as TAX_FNCACT alone).
 var defaultGDELTThemes = []string{
-	"ARMEDCONFLICT", "TERROR", "PROTEST", "REBELLION", "MILITARY",
+	// Conflict, security, defence, terrorism, unrest.
+	"ARMEDCONFLICT", "TERROR", "PROTEST", "REBELLION", "MILITARY", "SECURITY_SERVICES",
+	"KILL", "WOUND", "KIDNAP", "ARREST", "TRIAL", "CRIME", "VIOLENT_UNREST",
+	"CEASEFIRE", "PEACEKEEPING", "BORDER", "INSURGENCY", "COUP", "ASSASSINATION",
+	"WMD", "NUCLEAR", "CYBER", "ESPIONAGE", "MARITIME", "PIRACY",
+
+	// Disasters, weather, hazards, humanitarian crises.
 	"NATURAL_DISASTER", "MANMADE_DISASTER", "WILDFIRE", "FLOOD", "EARTHQUAKE",
 	"DROUGHT", "CYCLONE", "HURRICANE", "TSUNAMI", "VOLCANO", "LANDSLIDE",
-	"EPIDEMIC", "DISEASE", "CRISISLEX",
-	"REFUGEE", "SANCTIONS", "HUMAN_RIGHTS", "ELECTION",
-	"ECON_", "ENERGY", "OIL", "TRADE", "NUCLEAR", "CYBER", "MARITIME",
-	"FOOD_SECURITY", "CLIMATE", "ENV_",
+	"FAMINE", "EVACUATION", "POWER_OUTAGE", "CRISISLEX", "UNGP_",
+	"REFUGEE", "MIGRATION", "IMMIGRATION", "HUMANITARIAN", "AID_",
+
+	// Health, science, technology, space.
+	"EPIDEMIC", "PANDEMIC", "DISEASE", "HEALTH_", "MEDICAL", "VACCINE",
+	"SCIENCE", "TECH_", "AI_", "SPACE", "TELECOM", "SEMICONDUCTOR",
+
+	// Politics, governance, diplomacy, law, rights.
+	"ELECTION", "GENERAL_GOVERNMENT", "LEGISLATION", "LEADER", "DIPLOMACY",
+	"TREATY", "SANCTIONS", "HUMAN_RIGHTS", "CORRUPTION", "DEMOCRACY",
+	"CONSTITUTIONAL", "SOVEREIGNTY", "COURT", "JUSTICE", "REGULATION",
+	"POLICY", "FOREIGN_POLICY", "NATO", "EU_", "UN_",
+
+	// Economy, finance, energy, trade, infrastructure, transport.
+	"ECON_", "ENERGY", "OIL", "GAS", "TRADE", "TARIFF", "INFLATION",
+	"CENTRAL_BANK", "DEBT", "BANKRUPTCY", "STRIKE", "LABOR", "UNEMPLOYMENT",
+	"INFRASTRUCTURE", "AVIATION", "RAIL", "SHIPPING", "SUPPLY_CHAIN",
+	"FOOD_SECURITY", "AGRICULTURE", "WATER_SECURITY", "HOUSING",
+
+	// Climate, environment, society, education, media.
+	"CLIMATE", "ENV_", "POLLUTION", "DEFORESTATION", "BIODIVERSITY",
+	"EDUCATION", "MEDIA_", "FREEDOM_OF_SPEECH", "CENSORSHIP",
 }
 
 func gdeltThemeAllowed(themes []string) bool {

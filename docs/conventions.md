@@ -108,8 +108,12 @@ Every flag has a `DOR_*` fallback. An explicit flag wins.
 | `--rss-shard` | `DOR_RSS_SHARD` | `-1` (all shards in this process) |
 | `--rss-concurrency` | `DOR_RSS_CONCURRENCY` | `8` |
 | `--gdelt-file` | `DOR_GDELT_FILE` | `gkg` (`export` selects CAMEO events) |
-| `--gdelt-max-items` | `DOR_GDELT_MAX_ITEMS` | `300` |
+| `--gdelt-max-items` | `DOR_GDELT_MAX_ITEMS` | `1500` |
+| `--gdelt-domain-mode` | `DOR_GDELT_DOMAIN_MODE` | `open` (`allowlist` restricts to curated domains) |
 | `--gdelt-extra-domains` | `DOR_GDELT_EXTRA_DOMAINS` | empty |
+| `--gdelt-require-location` | `DOR_GDELT_REQUIRE_LOCATION` | `false` (`true` drops unlocated rows) |
+| `--gdelt-allow-all-themes` | `DOR_GDELT_ALLOW_ALL_THEMES` | `false` (`true` bypasses theme filter) |
+| `--gdelt-pace-window` | `DOR_GDELT_PACE_WINDOW` | `14m` (`0` disables drip pacing) |
 | `--reliefweb-appname` | `DOR_RELIEFWEB_APPNAME` | empty (adapter disabled) |
 | `--db-url` | `DOR_DATABASE_URL` | `postgres://dor:dor@127.0.0.1:5433/dor?sslmode=disable` (empty/off disables) |
 | `--db-max-conns` | `DOR_DB_MAX_CONNECTIONS` | `10` |

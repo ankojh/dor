@@ -451,6 +451,9 @@ commandScope.onmessage = (event) => {
     void start(command.mode);
   } else if (command?.type === "refresh") {
     refreshFromGateway();
+  } else if (command?.type === "setSince") {
+    state.since = Math.max(0, Math.floor(command.since || 0));
+    refreshFromGateway();
   } else if (command?.type === "frame") {
     const patch = awaitingSnapshot ? null : state.flush();
     if (patch) statusScope.postMessage(patch, transferablesOf(patch));

@@ -115,9 +115,10 @@ export function focusOpacity(state: number, focusActive: boolean): number {
   }
 }
 
-/** Strength floor at rest; below 0.3 a link is never drawn. */
-export const ARC_MIN_STRENGTH = 0.3;
-export const DEFAULT_STRENGTH_FLOOR = 0.6;
+/** Hard minimum strength to render; indirect/partial links start around 0.14. */
+export const ARC_MIN_STRENGTH = 0.12;
+/** Default ambient floor so Strong, Related, and Partial links are all visible at rest. */
+export const DEFAULT_STRENGTH_FLOOR = 0.15;
 /** At rest, spend the arc budget on the strongest links first. */
 export const ARC_BUDGET = 900;
 export const ARC_WIDTH_MIN = 0.6;
@@ -130,7 +131,7 @@ export const ARC_PULSE_2 = 0.75;
 export const ARC_SECOND_WIDTH_SCALE = 0.65;
 export const ARC_SECOND_ALPHA_SCALE = 0.5;
 /** Link half-width glow multiplier in the custom shader. */
-export const ARC_GLOW_WIDTH_SCALE = 1.35;
+export const ARC_GLOW_WIDTH_SCALE = 1.65;
 
 export type ArcEncoding = {
   /** Stroke width in CSS pixels, 0.6 → 3.4. */
@@ -148,8 +149,8 @@ export type ArcEncoding = {
 
 /**
  * Arc strength encoding from docs and the relation-strength page:
- * width 0.6→3.4 px, opacity 0.2→0.95, pulses at 0.3 / 0.5 / 0.75,
- * dashed for thematic. Below 0.30 no line exists.
+ * width 0.6→3.4 px, opacity 0.2→0.95, pulses at 0.5 / 0.75,
+ * dashed for thematic. Below ARC_MIN_STRENGTH no line exists.
  */
 export function encodeArc(
   type: number,

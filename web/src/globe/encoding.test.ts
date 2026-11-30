@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ARC_MIN_STRENGTH,
+  DEFAULT_STRENGTH_FLOOR,
   FOCUS_AMBIENT,
   FOCUS_FOCUSED,
   FOCUS_LINKED,
@@ -41,11 +42,12 @@ describe("arc strength encoding", () => {
   });
 
   it("respects both the hard minimum and the floor for rest visibility", () => {
-    expect(ARC_MIN_STRENGTH).toBe(0.3);
-    expect(encodeArc(LINK_CAUSAL, 0.29, 0).visibleAtRest).toBe(false);
-    expect(encodeArc(LINK_CAUSAL, 0.3, 0).visibleAtRest).toBe(true);
-    expect(encodeArc(LINK_CAUSAL, 0.5).visibleAtRest).toBe(false);
-    expect(encodeArc(LINK_CAUSAL, 0.6).visibleAtRest).toBe(true);
+    expect(ARC_MIN_STRENGTH).toBe(0.12);
+    expect(DEFAULT_STRENGTH_FLOOR).toBe(0.15);
+    expect(encodeArc(LINK_CAUSAL, 0.11, 0).visibleAtRest).toBe(false);
+    expect(encodeArc(LINK_CAUSAL, 0.12, 0).visibleAtRest).toBe(true);
+    expect(encodeArc(LINK_CAUSAL, 0.14).visibleAtRest).toBe(false);
+    expect(encodeArc(LINK_CAUSAL, 0.15).visibleAtRest).toBe(true);
     expect(encodeArc(LINK_CAUSAL, 0.7, 0.8).visibleAtRest).toBe(false);
     expect(encodeArc(LINK_CAUSAL, 0.8, 0.8).visibleAtRest).toBe(true);
   });

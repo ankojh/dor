@@ -4,10 +4,11 @@ import type {
   CustomRenderMethodInput,
   Map as MapLibreMap,
 } from "maplibre-gl";
+import { projectArcVertex } from "../arc-hit";
 import { CATEGORY_COLORS, DEFAULT_STRENGTH_FLOOR, LINK_COLORS } from "../encoding";
 import { choosePick, decodePickId, type PickHit } from "../pick";
 import { lngLatToMercator, matrixTranslate, splitMercator } from "../mercator";
-import { RIPPLE_PULSE_SECONDS } from "../ripples";
+import { RIPPLE_LIFETIME_SECONDS, RIPPLE_PULSE_SECONDS } from "../ripples";
 import type { FakeInit, FocusPatch, StreamPatch } from "../../worker/fake/protocol";
 import { GlobeGpuData } from "./buffers";
 import {
@@ -99,6 +100,7 @@ const COMMON_UNIFORMS = [
   "uAnchorHi",
   "uAnchorLo",
   "uViewport",
+  "uCameraCenter",
   "uTime",
   "uFocusAt",
   "uHasFocus",
@@ -111,6 +113,22 @@ const COMMON_UNIFORMS = [
   "uHeatOn",
   "uReducedMotion",
 ];
+
+function mercToUnit(mx: number, my: number): [number, number, number] {
+  const lng = (mx - 0.5) * Math.PI * 2;
+  const lat =
+    2 * Math.atan(Math.exp(Math.PI * (1 - 2 * Math.max(0.001, Math.min(0.999, my))))) - Math.PI / 2;
+  const cl = Math.cos(lat);
+  return [cl * Math.cos(lng), cl * Math.sin(lng), Math.sin(lat)];
+}
+
+function unitToMerc(px: number, py: number, pz: number): [number, number] {
+  const lng = Math.atan2(py, px);
+  const lat = Math.max(-1.4835, Math.min(1.4835, Math.asin(Math.max(-0.999, Math.min(0.999, pz)))));
+  const mx = lng / (Math.PI * 2) + 0.5;
+  const my = 0.5 - Math.log(Math.tan(Math.PI / 4 + lat / 2)) / (Math.PI * 2);
+  return [mx, Math.max(0.001, Math.min(0.999, my))];
+}
 
 /**
  * The custom WebGL path: one instanced draw per primitive, static attributes
@@ -141,9 +159,10 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   private tethersVisible = true;
   private heatVisible = true;
   private quality = 0;
-  private readonly reducedMotion = typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(prefers-reduced-motion: reduce)")
-    : null;
+  private readonly reducedMotion =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
 
   private dotProgram: ProgramInfo | null = null;
   private arcProgram: ProgramInfo | null = null;
@@ -184,6 +203,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     anchorHiY: 0,
     anchorLoX: 0,
     anchorLoY: 0,
+    cameraLngRad: 0,
+    cameraLatRad: 0,
     width: 1,
     height: 1,
   };
@@ -347,9 +368,89 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     return choosePick(null, link);
   }
 
+  /**
+   * Hit-test active far-side horizon ripples on the globe limb. Lets clicking
+   * an over-the-horizon shockwave rotate the globe straight to that breaking story.
+   */
+  pickFarSideRipple(
+    clientX: number,
+    clientY: number,
+    hitRadiusPx = 30,
+  ): { lng: number; lat: number; storyIndex: number } | null {
+    const init = this.init;
+    const state = this.renderState;
+    if (!init || !state.globe || !this.frames) return null;
+    const now = state.time;
+    const ripples = init.ripples;
+    const cCos = Math.cos(state.cameraLatRad);
+    const cx = cCos * Math.cos(state.cameraLngRad);
+    const cy = cCos * Math.sin(state.cameraLngRad);
+    const cz = Math.sin(state.cameraLatRad);
+    let best: { lng: number; lat: number; storyIndex: number; dist: number } | null = null;
+
+    for (let i = 0; i < init.rippleCapacity; i++) {
+      const intensity = ripples.intensity[i] ?? 0;
+      const spawnAt = ripples.spawnAt[i] ?? Number.NEGATIVE_INFINITY;
+      const age = now - spawnAt;
+      if (intensity <= 0 || age < 0 || age >= RIPPLE_LIFETIME_SECONDS) continue;
+
+      const hiX = ripples.mercHi[i * 2]!;
+      const hiY = ripples.mercHi[i * 2 + 1]!;
+      const loX = ripples.mercLo[i * 2]!;
+      const loY = ripples.mercLo[i * 2 + 1]!;
+      // Front-side ripples project normally; only test clipped (far-side) ones here.
+      if (projectArcVertex(state, hiX, hiY, loX, loY, 2) !== null) continue;
+
+      const [px, py, pz] = mercToUnit(hiX + loX, hiY + loY);
+      const dotCP = cx * px + cy * py + cz * pz;
+      let tx = px - dotCP * cx;
+      let ty = py - dotCP * cy;
+      let tz = pz - dotCP * cz;
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen < 1e-4) continue;
+      tx /= tLen;
+      ty /= tLen;
+      tz /= tLen;
+
+      let lo = 0.05;
+      let hi = 1.55;
+      for (let iter = 0; iter < 6; iter++) {
+        const mid = 0.5 * (lo + hi);
+        const ca = Math.cos(mid);
+        const sa = Math.sin(mid);
+        const [mx, my] = unitToMerc(ca * cx + sa * tx, ca * cy + sa * ty, ca * cz + sa * tz);
+        if (projectArcVertex(state, mx, my, 0, 0, 2) === null) hi = mid;
+        else lo = mid;
+      }
+      const ang = lo * 0.985;
+      const [lmx, lmy] = unitToMerc(
+        Math.cos(ang) * cx + Math.sin(ang) * tx,
+        Math.cos(ang) * cy + Math.sin(ang) * ty,
+        Math.cos(ang) * cz + Math.sin(ang) * tz,
+      );
+      const screen = projectArcVertex(state, lmx, lmy, 0, 0, 2);
+      if (!screen) continue;
+      const dist = Math.hypot(clientX - screen.x, clientY - screen.y);
+      if (dist <= hitRadiusPx && (!best || dist < best.dist)) {
+        const lng = (hiX + loX - 0.5) * 360;
+        const lat =
+          ((2 * Math.atan(Math.exp(Math.PI * (1 - 2 * (hiY + loY)))) - Math.PI / 2) * 180) /
+          Math.PI;
+        best = {
+          lng,
+          lat,
+          storyIndex: ripples.storyIndex[i] ?? -1,
+          dist,
+        };
+      }
+    }
+    return best ? { lng: best.lng, lat: best.lat, storyIndex: best.storyIndex } : null;
+  }
+
   /** Hover uses the last drawn projection and CPU mirrors; GPU readback stays click-only. */
   hoverFocusedArc(indices: readonly number[], x: number, y: number): number | null {
-    if (!this.gl || !this.data || !this.linesVisible || !this.hasFocus || !this.frames) return null;
+    if (!this.gl || !this.data || !this.linesVisible || !this.hasFocus || !this.frames)
+      return null;
     return this.data.hitFocusedArc(indices, this.renderState, x, y, {
       zoom: this.renderState.zoom,
       time: this.renderState.time,
@@ -485,6 +586,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     if (anchorLo) gl.uniform2f(anchorLo, state.anchorLoX, state.anchorLoY);
     const viewport = set("uViewport");
     if (viewport) gl.uniform2f(viewport, state.width, state.height);
+    const cameraCenter = set("uCameraCenter");
+    if (cameraCenter) gl.uniform2f(cameraCenter, state.cameraLngRad, state.cameraLatRad);
     const time = set("uTime");
     if (time) gl.uniform1f(time, state.time);
     const focusAt = set("uFocusAt");
@@ -523,17 +626,18 @@ export class CustomGlobeLayer implements CustomLayerInterface {
   stream(patch: StreamPatch): void {
     // Keep the bounded recent slots through a style/context rebuild. Their
     // original epoch timestamps ensure restoration cannot restart animations.
-    if (this.init) for (const ripple of patch.ripples) {
-      const arrays = this.init.ripples;
-      const i = ripple.slot;
-      if (i < 0 || i >= this.init.rippleCapacity) continue;
-      arrays.mercHi.set(ripple.mercHi, i * 2);
-      arrays.mercLo.set(ripple.mercLo, i * 2);
-      arrays.category[i] = ripple.category;
-      arrays.spawnAt[i] = ripple.spawnAt;
-      arrays.intensity[i] = ripple.intensity;
-      arrays.storyIndex[i] = ripple.storyIndex;
-    }
+    if (this.init)
+      for (const ripple of patch.ripples) {
+        const arrays = this.init.ripples;
+        const i = ripple.slot;
+        if (i < 0 || i >= this.init.rippleCapacity) continue;
+        arrays.mercHi.set(ripple.mercHi, i * 2);
+        arrays.mercLo.set(ripple.mercLo, i * 2);
+        arrays.category[i] = ripple.category;
+        arrays.spawnAt[i] = ripple.spawnAt;
+        arrays.intensity[i] = ripple.intensity;
+        arrays.storyIndex[i] = ripple.storyIndex;
+      }
     this.data?.updateStream(patch);
   }
 
@@ -753,6 +857,8 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     state.anchorHiY = anchorHiY;
     state.anchorLoX = anchorLoX;
     state.anchorLoY = anchorLoY;
+    state.cameraLngRad = (center.lng * Math.PI) / 180;
+    state.cameraLatRad = (center.lat * Math.PI) / 180;
     state.main.set(projection.mainMatrix);
     state.fallback.set(projection.fallbackMatrix);
     state.tile.set(projection.tileMercatorCoords);
@@ -818,7 +924,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     }
 
     for (const [index, spawnedAt] of this.arrivalPulses) {
-      if (!this.linesVisible || (spawnedAt >= 0 && state.time - spawnedAt > 2)) {
+      if (!this.linesVisible || (spawnedAt >= 0 && state.time - spawnedAt > 2.2)) {
         this.arrivalPulses.delete(index);
       }
     }
@@ -838,7 +944,7 @@ export class CustomGlobeLayer implements CustomLayerInterface {
       const pulses = new Float32Array(128).fill(-1);
       let pulseIndex = 0;
       for (const [index, pendingAt] of this.arrivalPulses) {
-        if (pendingAt >= 0 && state.time - pendingAt > 2) {
+        if (pendingAt >= 0 && state.time - pendingAt > 2.2) {
           this.arrivalPulses.delete(index);
           continue;
         }
@@ -872,11 +978,23 @@ export class CustomGlobeLayer implements CustomLayerInterface {
     }
 
     gl.bindVertexArray(null);
-    if (this.linesVisible && this.arrivalPulses.size > 0 && !this.reducedMotion?.matches) this.map.triggerRepaint();
-    // Only the bounded GPU slots need animation frames. Halos remain static
-    // after the pulse; worker expiry clears them even on a quiet stream.
-    if (this.timeOverride === null && !this.reducedMotion?.matches && this.init?.ripples.spawnAt.some((at, i) =>
-      this.init!.ripples.intensity[i]! > 0 && state.time >= at && state.time - at < RIPPLE_PULSE_SECONDS,
-    )) this.map.triggerRepaint();
+    const animateArcs =
+      this.linesVisible &&
+      data.arcMesh.instanceCount > 0 &&
+      this.quality < 2 &&
+      this.timeOverride === null &&
+      !this.reducedMotion?.matches;
+    const animateRipples =
+      this.timeOverride === null &&
+      !this.reducedMotion?.matches &&
+      this.init?.ripples.spawnAt.some(
+        (at, i) =>
+          this.init!.ripples.intensity[i]! > 0 &&
+          state.time >= at &&
+          state.time - at < RIPPLE_PULSE_SECONDS,
+      );
+    if (animateArcs || animateRipples || (this.linesVisible && this.arrivalPulses.size > 0 && !this.reducedMotion?.matches)) {
+      this.map.triggerRepaint();
+    }
   }
 }

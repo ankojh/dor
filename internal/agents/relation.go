@@ -2935,7 +2935,7 @@ func (c *relationCore) storyInput(ctx context.Context, e *relationEntry) decide.
 	in := decide.Story{
 		ID:       e.story.Id,
 		Title:    e.story.Title,
-		Entities: e.entities,
+		Entities: effectiveEntities(e),
 		Place:    storyPlace(e.story),
 		Category: categoryName(e.story.Category),
 	}
@@ -3016,10 +3016,11 @@ func (c *relationCore) candidates(self *relationEntry, now time.Time) []*relatio
 		share bool
 	}
 	list := make([]scored, 0, len(all))
+	selfEntities := effectiveEntities(self)
 	for _, e := range all {
 		score := cheapScore(self, e, now)
-		share := shareEntity(self.entities, e.entities)
-		if score < 0.2 && !share {
+		share := shareEntity(selfEntities, effectiveEntities(e))
+		if score < 0.16 && !share {
 			continue
 		}
 		list = append(list, scored{entry: e, score: score, share: share})
@@ -3052,15 +3053,76 @@ func (c *relationCore) candidates(self *relationEntry, now time.Time) []*relatio
 		out = append(out, s.entry)
 		entityAdded++
 	}
-	if len(out) > 12 {
-		out = out[:12]
+	if len(out) > 16 {
+		out = out[:16]
+	}
+	return out
+}
+
+var relationTitleStopwords = map[string]bool{
+	"about": true, "after": true, "against": true, "amid": true, "among": true,
+	"around": true, "because": true, "before": true, "being": true, "between": true,
+	"could": true, "during": true, "first": true, "from": true, "have": true,
+	"into": true, "latest": true, "more": true, "most": true, "near": true,
+	"news": true, "over": true, "place": true, "report": true, "reports": true,
+	"said": true, "says": true, "since": true, "some": true, "still": true,
+	"story": true, "that": true, "their": true, "there": true, "these": true,
+	"they": true, "this": true, "those": true, "through": true, "under": true,
+	"update": true, "what": true, "when": true, "where": true, "which": true,
+	"while": true, "will": true, "with": true, "without": true, "would": true,
+}
+
+// effectiveEntities returns the story's extracted entities when present, or
+// lightweight salient title keywords when upstream entity extraction is empty.
+// This ensures candidate discovery and overlap scoring still connect related
+// stories across cities and topics even when NER metadata is absent.
+func effectiveEntities(e *relationEntry) []string {
+	if e == nil {
+		return nil
+	}
+	if len(e.entities) > 0 {
+		return e.entities
+	}
+	if e.story == nil || e.story.Title == "" {
+		return nil
+	}
+	seen := make(map[string]bool, 8)
+	out := make([]string, 0, 8)
+	addToken := func(tok string) {
+		tok = strings.Trim(tok, `'".,:;!?()[]{}-`)
+		tok = strings.TrimSuffix(tok, "'s")
+		tok = strings.TrimSuffix(tok, "’s")
+		lower := lowerASCII(tok)
+		if len(lower) < 4 || relationTitleStopwords[lower] || seen[lower] {
+			return
+		}
+		allDigits := true
+		for i := 0; i < len(lower); i++ {
+			if lower[i] < '0' || lower[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return
+		}
+		seen[lower] = true
+		out = append(out, tok)
+	}
+	for _, field := range strings.FieldsFunc(e.story.Title, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z') && !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '\'' && r != '’' && r != '-'
+	}) {
+		addToken(field)
+		if len(out) >= 8 {
+			break
+		}
 	}
 	return out
 }
 
 func cheapScore(a, b *relationEntry, now time.Time) float64 {
 	cos := cosine(a.vec, b.vec)
-	ent := entityOverlap(a.entities, b.entities)
+	ent := entityOverlap(effectiveEntities(a), effectiveEntities(b))
 	gap := math.Abs(float64(a.firstSeen - b.firstSeen))
 	timeProx := math.Exp(-gap / 86400)
 	place := 0.5

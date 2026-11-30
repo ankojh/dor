@@ -6,143 +6,57 @@ export function readSince(search: string): number {
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
-type ResetJournal = { id?: string; cutoff?: number; state?: string; error?: string };
+type StartFreshProps = {
+  since?: number;
+  onSinceChange?: (next: number) => void;
+};
 
-export function StartFresh() {
-  const [confirming, setConfirming] = createSignal(false);
-  const [resetting, setResetting] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const [since, setSince] = createSignal(readSince(location.search));
-  let acknowledged = Math.max(Number(history.state?.dorResetAt) || 0, since());
-  let disposed = false;
-  let polling = false;
-  const controller = new AbortController();
+/**
+ * Non-destructive view reset: hides older news behind a live time cutoff
+ * while preserving every stored story, link and wire item so the user can
+ * restore all older news at any time with one click.
+ */
+export function StartFresh(props: StartFreshProps) {
+  const [localSince, setLocalSince] = createSignal(readSince(location.search));
+  const activeSince = () => (props.since !== undefined ? props.since : localSince());
 
-  const observe = (journal: ResetJournal): void => {
-    if (!journal.id) return;
-    if (journal.state === "failed") {
-      setResetting(true);
-      setError(journal.error || "Reset failed. Dor must finish the reset before it can start.");
-    } else if (journal.state === "pending") {
-      setResetting(true);
-    } else if (journal.state === "done" && journal.cutoff) {
-      setResetting(false);
-      if (journal.cutoff <= acknowledged) return;
-      acknowledged = journal.cutoff;
-      history.replaceState({ ...history.state, dorResetAt: acknowledged }, "");
-      if (since() === acknowledged) return;
-      const url = new URL(location.href);
-      url.searchParams.set("since", String(acknowledged));
-      location.replace(url.href);
+  const applyCutoff = (next: number): void => {
+    const url = new URL(location.href);
+    if (next > 0) url.searchParams.set("since", String(next));
+    else url.searchParams.delete("since");
+    history.replaceState(history.state, "", url);
+    setLocalSince(next);
+    if (props.onSinceChange) {
+      props.onSinceChange(next);
+    } else {
+      location.reload();
     }
   };
-
-  const poll = async (): Promise<void> => {
-    if (polling || disposed) return;
-    polling = true;
-    try {
-      const response = await fetch("/api/ops", {
-        credentials: "same-origin",
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (response.ok) {
-        const body = await response.json();
-        if (!disposed) observe(body.news_reset ?? {});
-      }
-    } catch {
-      return;
-    } finally {
-      polling = false;
-    }
-  };
-
-  const reset = async (): Promise<void> => {
-    if (resetting()) return;
-    setError("");
-    setResetting(true);
-    try {
-      const response = await fetch("/ops", {
-        credentials: "same-origin",
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error("Could not open the same-origin ops session.");
-      const document = new DOMParser().parseFromString(await response.text(), "text/html");
-      const token = document.querySelector('meta[name="dor-ops-token"]')?.getAttribute("content");
-      if (!token) throw new Error("The ops session did not supply a confirmation token.");
-      const action = await fetch("/api/ops/control", {
-        method: "POST",
-        credentials: "same-origin",
-        signal: controller.signal,
-        headers: { "Content-Type": "application/json", "X-Dor-Ops-Token": token },
-        body: JSON.stringify({ action: "news.reset" }),
-      });
-      const body = await action.json();
-      if (!action.ok) throw new Error(body.error || "Start fresh failed.");
-      if (!disposed) {
-        setConfirming(false);
-        observe(body.news_reset ?? {});
-      }
-    } catch (failure) {
-      if (!disposed) {
-        setError(String(failure));
-        setResetting(false);
-      }
-    }
-  };
-
-  onMount(() => {
-    if (acknowledged > 0) {
-      history.replaceState({ ...history.state, dorResetAt: acknowledged }, "");
-    }
-    void poll();
-    const timer = setInterval(() => void poll(), 3000);
-    onCleanup(() => {
-      disposed = true;
-      controller.abort();
-      clearInterval(timer);
-    });
-  });
 
   return (
     <div class="start-fresh">
-      <button class="text-btn" disabled={resetting()} onClick={() => setConfirming(true)}>
-        {resetting() ? "Resetting…" : "Start fresh"}
-      </button>
-      <Show when={confirming()}>
-        <div role="alert" class="reset-confirmation">
-          <p>
-            This permanently deletes all stored news, stories, links and history for everyone. This
-            cannot be undone.
-          </p>
-          <button class="chip" onClick={() => setConfirming(false)} disabled={resetting()}>
-            Cancel
-          </button>{" "}
-          <button class="chip" onClick={() => void reset()} disabled={resetting()}>
-            Permanently delete and start fresh
-          </button>
-        </div>
-      </Show>
-      <Show when={since()}>
-        <p class="feed-state">
-          Started fresh at {localDateTime(since() * 1000)}{" "}
+      <div class="start-fresh-actions">
+        <button
+          class="text-btn"
+          title="Hide older news and stream only new arrivals from now. Older news stays saved and can be restored anytime."
+          onClick={() => applyCutoff(Math.floor(Date.now() / 1000))}
+        >
+          {activeSince() > 0 ? "Reset to now" : "Start fresh"}
+        </button>
+        <Show when={activeSince() > 0}>
           <button
-            class="text-btn"
-            onClick={() => {
-              const url = new URL(location.href);
-              url.searchParams.delete("since");
-              history.replaceState(history.state, "", url);
-              setSince(0);
-              location.reload();
-            }}
+            class="chip start-fresh-restore"
+            title="Remove the time filter and bring back all older news"
+            onClick={() => applyCutoff(0)}
           >
-            Clear time filter
+            Show older news
           </button>
+        </Show>
+      </div>
+      <Show when={activeSince() > 0}>
+        <p class="feed-state start-fresh-note">
+          Fresh since {localDateTime(activeSince() * 1000)} · older news kept
         </p>
-      </Show>
-      <Show when={error()}>
-        <p role="alert">{error()}</p>
       </Show>
     </div>
   );

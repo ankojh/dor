@@ -121,10 +121,15 @@ export class LiveState {
     links = links.filter(
       (link) => !this.excludedStories.has(link.a) && !this.excludedStories.has(link.b),
     );
+    const keptStories = new Set(stories.map((story) => story.id));
     recentWire =
       Date.now() < this.since * 1000
         ? []
-        : recentWire.filter((row) => !this.excludedStories.has(row.storyId));
+        : recentWire.filter(
+            (row) =>
+              !this.excludedStories.has(row.storyId) &&
+              (this.since <= 0 || keptStories.has(row.storyId) || Number(row.at) >= this.since),
+          );
     this.stories.clear();
     this.links.clear();
     this.semanticStories.clear();

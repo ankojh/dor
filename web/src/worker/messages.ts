@@ -151,4 +151,5 @@ export type WorkerCommand =
   | { type: "refresh" }
   | { type: "focus"; storyId: string }
   | { type: "filters"; filters: WireFilters }
-  | { type: "prompts"; prompts: string[] };
+  | { type: "prompts"; prompts: string[] }
+  | { type: "setSince"; since: number };

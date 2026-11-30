@@ -22,7 +22,8 @@ import {
 } from "./live-data";
 import { greatCirclePoint, mercatorToLngLat } from "./mercator";
 import { RIPPLE_LIFETIME_SECONDS } from "./ripples";
-import { categoryColor, linkColor } from "./encoding";
+import { ARC_MIN_STRENGTH, DEFAULT_STRENGTH_FLOOR, categoryColor, linkColor, linkLabel } from "./encoding";
+import { relationshipStrengthTier } from "../ui/links";
 import { shouldIgnoreGlobeKeys } from "../keyboard";
 import { buildLabelsOnlyStyle } from "./style/dor-labels";
 import { TilePrefetcher } from "./tile-prefetch";
@@ -227,7 +228,7 @@ export class LiveGlobe {
   private heatVisible = true;
   private coastlineVisible = true;
   private quality = 0;
-  private floor = 0.6;
+  private floor = DEFAULT_STRENGTH_FLOOR;
   private tileFailed = false;
   private scale: GlobeScale | null = null;
   private match: MatchSummary = { active: false, matched: 0, total: 0 };
@@ -674,6 +675,13 @@ export class LiveGlobe {
       if (pick?.kind === "link") {
         const info = this.linkInfo(pick.index);
         if (info) this.options.onLinkClick?.(info);
+        return;
+      }
+      const farHit = this.layer.pickFarSideRipple(event.point.x, event.point.y);
+      if (farHit) {
+        const entry = farHit.storyIndex >= 0 ? this.data?.stories[farHit.storyIndex] : undefined;
+        if (entry) this.focusStoryId(entry.story.id);
+        else this.flyTo([farHit.lng, farHit.lat], Math.max(2.6, this.map.getZoom()));
       }
     });
     window.addEventListener("keydown", this.onKeyDown);
@@ -1184,7 +1192,7 @@ export class LiveGlobe {
     // Declutter: label only the strongest handful; MapLibre drops the rest on
     // collision. Any other link reveals its label on hover.
     const labelled = this.focused.hud.links
-      .filter((link) => link.strength >= 0.3)
+      .filter((link) => link.strength >= ARC_MIN_STRENGTH)
       .sort((left, right) => right.strength - left.strength)
       .slice(0, 7);
     const features = labelled
@@ -1196,11 +1204,12 @@ export class LiveGlobe {
         const end = data.stories[b];
         if (!start || !end) return null;
         const mid = greatCirclePoint([start.lng, start.lat], [end.lng, end.lat], 0.5);
+        const tier = relationshipStrengthTier(link.strength);
         return {
           type: "Feature" as const,
           geometry: { type: "Point" as const, coordinates: mid },
           properties: {
-            label: `${link.strength.toFixed(2)} · ${(link.distanceKm ?? 0).toFixed(0)} km`,
+            label: `${linkLabel(link.type)} · ${tier.short} (${link.strength.toFixed(2)})`,
             color: hexColor(linkColor(link.type)),
             linkIndex: link.index,
             priority: rank,
@@ -1243,7 +1252,7 @@ export class LiveGlobe {
           type: "Feature",
           geometry: { type: "Point", coordinates: mid },
           properties: {
-            label: `${link.strength.toFixed(2)} · ${(link.distanceKm ?? 0).toFixed(0)} km`,
+            label: `${linkLabel(link.type)} · ${relationshipStrengthTier(link.strength).label} (${link.strength.toFixed(2)}) · Click for details`,
             color: hexColor(linkColor(link.type)),
           },
         },
@@ -1768,7 +1777,7 @@ export class LiveGlobe {
   }
 
   setStrengthFloor(floor: number): void {
-    this.floor = Math.max(0.3, Math.min(0.95, floor));
+    this.floor = Math.max(ARC_MIN_STRENGTH, Math.min(0.95, floor));
     this.layer.setStrengthFloor(this.floor);
   }
 

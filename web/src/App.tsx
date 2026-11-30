@@ -16,7 +16,8 @@ import { TtlLruCache, LatestRequest } from "./text-cache";
 import { BriefLoader, type BriefProvenance, type StoryText } from "./brief";
 import { LruCache } from "./worker/lru";
 import type { LiveStory, StorySummary } from "./globe/live-data";
-import { categoryColor, categoryLabel } from "./globe/encoding";
+import { ARC_MIN_STRENGTH, DEFAULT_STRENGTH_FLOOR, categoryColor, categoryLabel } from "./globe/encoding";
+import { newsChime } from "./live/chime";
 import { connectionLabel, connectionStatusCopy } from "./live/connection";
 import { mergeWireRow } from "./live/wire";
 import { wireLocation } from "./live/wire-location";
@@ -33,7 +34,7 @@ import {
   localZone,
   refreshDisplayTimeEnvironment,
 } from "./display-time";
-import { groupLinksByStrength } from "./ui/links";
+import { describeRelationship, groupLinksByStrength, relationshipStrengthTier } from "./ui/links";
 import { nextSearchIndex } from "./ui/search";
 import { sheetSwipeDirection } from "./ui/sheet-gesture";
 import {
@@ -238,14 +239,14 @@ function displayPlaces(locations: StorySummary["locations"]): PlaceRow[] {
 }
 
 function linkOrder(link: LinkInfo): {
-  first: { title: string; place: string };
-  second: { title: string; place: string };
+  first: { id: string; title: string; place: string };
+  second: { id: string; title: string; place: string };
   arrow: string;
 } {
-  const a = { title: link.aTitle, place: link.aPlace };
-  const b = { title: link.bTitle, place: link.bPlace };
+  const a = { id: link.aId, title: link.aTitle, place: link.aPlace };
+  const b = { id: link.bId, title: link.bTitle, place: link.bPlace };
   if (link.direction === 1) return { first: b, second: a, arrow: "→" };
-  if (link.direction === 2) return { first: a, second: b, arrow: "·" };
+  if (link.direction === 2) return { first: a, second: b, arrow: "↔" };
   return { first: a, second: b, arrow: "→" };
 }
 
@@ -422,7 +423,8 @@ async function fetchStoryBrief(storyId: string): Promise<StoryText> {
 }
 
 export function App() {
-  const since = readSince(location.search);
+  const [since, setSince] = createSignal(readSince(location.search));
+  const [soundMuted, setSoundMuted] = createSignal(newsChime.isMuted());
   let mapContainer!: HTMLDivElement;
   let scrollElement!: HTMLDivElement;
   let searchInput!: HTMLInputElement;
@@ -617,7 +619,7 @@ export function App() {
   const [layerTethers, setLayerTethers] = createSignal(true);
   const [layerLabels, setLayerLabels] = createSignal(true);
   const [layerHeat, setLayerHeat] = createSignal(true);
-  const [layerFloor, setLayerFloor] = createSignal(0.6);
+  const [layerFloor, setLayerFloor] = createSignal(DEFAULT_STRENGTH_FLOOR);
   const [perfOverlay, setPerfOverlay] = createSignal(false);
   const [filters, setFilters] = createSignal<WireFilters>({ ...EMPTY_FILTERS });
   const [filterPanelOpen, setFilterPanelOpen] = createSignal(false);
@@ -899,7 +901,8 @@ export function App() {
     prompts().some((prompt) => row.approxPrompts.includes(prompt));
 
   const visibleWireRows = createMemo(() => {
-    let rows = wireRows().filter((item) => item.receivedAt >= since * 1000);
+    const cutoffMs = since() * 1000;
+    let rows = cutoffMs > 0 ? wireRows().filter((item) => item.receivedAt >= cutoffMs) : wireRows();
     const active = filters();
     if (active.categories.length > 0) {
       const wanted = new Set(active.categories);
@@ -1174,6 +1177,7 @@ export function App() {
 
   const enqueueWire = (rows: WireRow[], hydrated = false): void => {
     let added = 0;
+    let chimeCategory: number | null = null;
     const updates: Array<{ key: string; row: WireRow }> = [];
     const removals: string[] = [];
     for (const row of rows) {
@@ -1240,6 +1244,7 @@ export function App() {
         // can no longer be exact. Identity is separate and stays intact.
         setWireOverflow(true);
       }
+      if (chimeCategory === null) chimeCategory = row.category ?? 0;
       added++;
     }
     if (removals.length > 0) {
@@ -1256,6 +1261,9 @@ export function App() {
           return update ? { ...item, row: mergeWireRow(item.row, update.row) } : item;
         }),
       );
+    }
+    if (!hydrated && added > 0 && chimeCategory !== null) {
+      newsChime.play(chimeCategory);
     }
     if (added > 0 && paused()) {
       setPendingNew((count) => count + added);
@@ -1971,7 +1979,24 @@ export function App() {
     }
   };
 
+  const applySince = (next: number): void => {
+    setSince(next);
+    setSelectedLink(null);
+    if (next > 0) {
+      liveGlobe?.clearFocus();
+      pendingWire.length = 0;
+      newExpiry.clear();
+      seenArrivalKeys.clear();
+      setFreshKeys(new Set<string>());
+      setWireRows([]);
+      setPendingNew(0);
+      setWireOverflow(false);
+    }
+    worker?.postMessage({ type: "setSince", since: next });
+  };
+
   onMount(() => {
+    newsChime.installAutoUnlock();
     if (initialQuery.has("diagnostics")) {
       (window as unknown as { __dorApp?: unknown }).__dorApp = {
         get bounds() {
@@ -2105,7 +2130,7 @@ export function App() {
       worker.postMessage({ type: "prompts", prompts: prompts() });
       worker.postMessage({
         type: "start",
-        since,
+        since: since(),
         mode:
           initialQuery.get("perf") === "1"
             ? "perf"
@@ -2682,6 +2707,20 @@ export function App() {
             Local {clock().zone} <b>{clock().text}</b>
           </span>
           <button
+            class={`ibtn chime-btn${soundMuted() ? " muted" : ""}`}
+            aria-pressed={!soundMuted()}
+            title={soundMuted() ? "News chime muted — click to enable" : "News chime on — click to mute"}
+            aria-label={soundMuted() ? "Unmute news arrival chime" : "Mute news arrival chime"}
+            onClick={() => {
+              const nextMuted = !soundMuted();
+              setSoundMuted(nextMuted);
+              newsChime.setMuted(nextMuted);
+              if (!nextMuted) newsChime.play(4, { force: true });
+            }}
+          >
+            {soundMuted() ? "🔇" : "🔔"}
+          </button>
+          <button
             class="ibtn bell"
             title="Alerts"
             aria-label="Alerts"
@@ -3080,7 +3119,7 @@ export function App() {
             >
               {pausedByUser() ? "Resume" : "Pause"}
             </button>
-            <StartFresh />
+            <StartFresh since={since()} onSinceChange={applySince} />
           </div>
           <p class="feed-state">
             {paused() ? "List held · globe keeps updating" : "Latest articles"} ·{" "}
@@ -3491,13 +3530,13 @@ export function App() {
               />
             </div>
             <div class="ln2">Link strength floor</div>
-            <div class="slider2" style={`--v:${Math.round(((layerFloor() - 0.3) / 0.65) * 100)}%`}>
+            <div class="slider2" style={`--v:${Math.round(((layerFloor() - ARC_MIN_STRENGTH) / (0.95 - ARC_MIN_STRENGTH)) * 100)}%`}>
               <span>all</span>
               <input
                 type="range"
-                min="0.3"
+                min={String(ARC_MIN_STRENGTH)}
                 max="0.95"
-                step="0.05"
+                step="0.03"
                 value={layerFloor()}
                 aria-label="Link strength floor"
                 onInput={(event) => {
@@ -3750,57 +3789,129 @@ export function App() {
             )}
           </For>
         </div>
+        <Show when={layerLines() && globe().linkCount > 0}>
+          <div class="rel-legend glass" aria-label="Relationship legend">
+            <span class="rel-legend-item">
+              <i class="rel-swatch rel-swatch--causal" />
+              Causal
+            </span>
+            <span class="rel-legend-item">
+              <i class="rel-swatch rel-swatch--reaction" />
+              Reaction
+            </span>
+            <span class="rel-legend-item">
+              <i class="rel-swatch rel-swatch--thematic" />
+              Thematic
+            </span>
+            <span class="rel-legend-item">
+              <i class="rel-swatch rel-swatch--partial" />
+              Partial
+            </span>
+            <span class="rel-legend-hint">Click any arc to describe</span>
+          </div>
+        </Show>
         <Show when={selectedLink()}>
-          {(link) => (
-            <div class="arc-popover glass">
-              <div class="arc-popover-head">
-                <span
-                  class="cap"
-                  style={`color:${link().type === 0 ? "#ffc25c" : link().type === 1 ? "#ff6fd8" : "#5ef2ff"}`}
-                >
-                  {typeName(link().type)} · {directionLabel(link())}
-                </span>
-                <button
-                  class="text-btn"
-                  aria-label="Close link details"
-                  onClick={() => setSelectedLink(null)}
-                >
-                  ×
-                </button>
-              </div>
-              <h3>{linkOrder(link()).first.title}</h3>
-              <h4>
-                {linkOrder(link()).arrow} {linkOrder(link()).second.title}
-              </h4>
-              <div class="facts">
-                <span>
-                  <b>{link().strength.toFixed(2)}</b> strength
-                </span>
-                <span>
-                  <b>{link().confidence.toFixed(2)}</b> confidence
-                </span>
-                <span>
-                  <b>{link().distanceKm.toFixed(0)}</b> km
-                </span>
-                <Show when={link().unverified}>
-                  <span class="unverified">unverified</span>
-                </Show>
-              </div>
-              <p class="brief">
-                {linkWhy()?.loading
-                  ? "Loading why…"
-                  : linkWhy()?.available
+          {(link) => {
+            const ordered = () => linkOrder(link());
+            const description = () => describeRelationship(link());
+            const colorHex = () =>
+              link().type === 0 ? "#ffc25c" : link().type === 1 ? "#ff6fd8" : "#5ef2ff";
+            return (
+              <div class="arc-popover glass" style={`--rel-c:${colorHex()}`}>
+                <div class="arc-popover-head">
+                  <div class="arc-badges">
+                    <span class="arc-type-pill" style={`color:${colorHex()};border-color:${colorHex()}`}>
+                      {typeName(link().type)}
+                    </span>
+                    <span class={`arc-tier-pill arc-tier-pill--${description().tier.id}`}>
+                      {description().tier.label}
+                    </span>
+                    <span class="cap">{directionLabel(link())}</span>
+                  </div>
+                  <button
+                    class="text-btn"
+                    aria-label="Close link details"
+                    onClick={() => setSelectedLink(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div class="arc-endpoints">
+                  <button
+                    class="arc-story-btn"
+                    onClick={() => liveGlobe?.focusStoryId(ordered().first.id)}
+                    title="Focus this story on the globe"
+                  >
+                    <span class="arc-story-tag">Story A</span>
+                    <strong>{ordered().first.title}</strong>
+                    <Show when={ordered().first.place}>
+                      <small>{ordered().first.place}</small>
+                    </Show>
+                  </button>
+                  <div class="arc-connector">
+                    <span class="arc-arrow" style={`color:${colorHex()}`}>
+                      {ordered().arrow}
+                    </span>
+                    <span class="arc-headline">{description().headline}</span>
+                  </div>
+                  <button
+                    class="arc-story-btn"
+                    onClick={() => liveGlobe?.focusStoryId(ordered().second.id)}
+                    title="Focus this story on the globe"
+                  >
+                    <span class="arc-story-tag">Story B</span>
+                    <strong>{ordered().second.title}</strong>
+                    <Show when={ordered().second.place}>
+                      <small>{ordered().second.place}</small>
+                    </Show>
+                  </button>
+                </div>
+                <div class="arc-meter">
+                  <div class="arc-meter-bar">
+                    <span style={`width:${Math.max(8, Math.round(link().strength * 100))}%;background:${colorHex()}`} />
+                  </div>
+                  <div class="facts">
+                    <span>
+                      <b>{link().strength.toFixed(2)}</b> strength
+                    </span>
+                    <span>
+                      <b>{Math.round(link().confidence * 100)}%</b> confidence
+                    </span>
+                    <span>
+                      <b>{Math.round(link().distanceKm).toLocaleString()}</b> km
+                    </span>
+                    <Show when={link().unverified}>
+                      <span class="unverified">unverified</span>
+                    </Show>
+                  </div>
+                </div>
+                <p class="brief">
+                  {linkWhy()?.available && linkWhy()?.why
                     ? linkWhy()!.why
-                    : "Why unavailable for this link yet."}
-              </p>
-              <div class="arc-popover-foot">
-                <span class="agentk">WHY · agent{linkWhyCached() ? " · cached" : ""}</span>
-                <button class="text-btn" onClick={() => void reportWrongLink(link())}>
-                  {linkReported() ? "reported" : "report wrong link"}
-                </button>
+                    : description().summary}
+                </p>
+                <Show when={description().sharedTopics.length > 0}>
+                  <div class="arc-topics">
+                    <For each={description().sharedTopics}>
+                      {(topic) => <span class="arc-topic-chip">{topic}</span>}
+                    </For>
+                  </div>
+                </Show>
+                <div class="arc-popover-foot">
+                  <span class="agentk">
+                    {linkWhy()?.available
+                      ? `WHY · AI explanation${linkWhyCached() ? " · cached" : ""}`
+                      : linkWhy()?.loading
+                        ? "WHY · loading AI detail…"
+                        : "RELATIONSHIP · live analysis"}
+                  </span>
+                  <button class="text-btn" onClick={() => void reportWrongLink(link())}>
+                    {linkReported() ? "reported" : "report wrong link"}
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          }}
         </Show>
         <Show when={perfOverlay()}>
           <div class="perf-chip mono">
@@ -4021,53 +4132,57 @@ export function App() {
                       </Show>
                     </div>
                   </details>
+                  <Show when={details().hud.links.length > 0}>
+                    <div class="sec side-links side-links--prominent">
+                      <div class="tierh">
+                        <span class="cap">Connected stories</span>
+                        <span class="cap">{details().hud.links.length} · click to describe</span>
+                      </div>
+                      <For each={linkTiers()}>
+                        {(tier) => (
+                          <>
+                            <div class="tierh">
+                              <span class="cap">{tier.label}</span>
+                              <span class="cap">{tier.links.length}</span>
+                            </div>
+                            <For each={tier.links}>
+                              {(link) => (
+                                <button
+                                  class="lk"
+                                  style={`--c:${link.type === 0 ? "#ffc25c" : link.type === 1 ? "#ff6fd8" : "#5ef2ff"}`}
+                                  onClick={() => {
+                                    const info = liveGlobe?.linkInfo(link.index);
+                                    if (info) openLink(info);
+                                  }}
+                                >
+                                  <span class="k">
+                                    {typeName(link.type)} · {relationshipStrengthTier(link.strength).short}{" "}
+                                    {link.direction === 1
+                                      ? "←"
+                                      : link.direction === 0
+                                        ? "→"
+                                        : "↔"}{" "}
+                                    {link.unverified ? "unverified · " : ""}
+                                    {link.place}
+                                  </span>
+                                  <span class="sbar">
+                                    {link.strength.toFixed(2)}
+                                    <i style={`--v:${Math.round(link.strength * 100)}%`} />
+                                  </span>
+                                  <span class="t">{link.title}</span>
+                                </button>
+                              )}
+                            </For>
+                          </>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                   <details class="coverage">
-                    <summary>Sources &amp; related coverage</summary>
+                    <summary>Sources &amp; coverage</summary>
                     <div class="sec">
                       <SourceArticles />
                     </div>
-                    <Show when={details().hud.links.length > 0}>
-                      <div class="sec side-links">
-                        <For each={linkTiers()}>
-                          {(tier) => (
-                            <>
-                              <div class="tierh">
-                                <span class="cap">{tier.label}</span>
-                                <span class="cap">{tier.links.length}</span>
-                              </div>
-                              <For each={tier.links}>
-                                {(link) => (
-                                  <button
-                                    class="lk"
-                                    style={`--c:${link.type === 0 ? "#ffc25c" : link.type === 1 ? "#ff6fd8" : "#5ef2ff"}`}
-                                    onClick={() => {
-                                      const info = liveGlobe?.linkInfo(link.index);
-                                      if (info) openLink(info);
-                                    }}
-                                  >
-                                    <span class="k">
-                                      {typeName(link.type)}{" "}
-                                      {link.direction === 1
-                                        ? "←"
-                                        : link.direction === 0
-                                          ? "→"
-                                          : "·"}{" "}
-                                      {link.unverified ? "unverified · " : ""}
-                                      {link.place}
-                                    </span>
-                                    <span class="sbar">
-                                      {link.strength.toFixed(2)}
-                                      <i style={`--v:${Math.round(link.strength * 100)}%`} />
-                                    </span>
-                                    <span class="t">{link.title}</span>
-                                  </button>
-                                )}
-                              </For>
-                            </>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
                   </details>
                 </>
               )}

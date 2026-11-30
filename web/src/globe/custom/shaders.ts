@@ -85,6 +85,7 @@ uniform mat4 uAnchorMatrix;
 uniform vec2 uAnchorHi;
 uniform vec2 uAnchorLo;
 uniform vec2 uViewport;
+uniform vec2 uCameraCenter;
 uniform float uTime;
 uniform float uFocusAt;
 uniform float uStoryTexWidth;
@@ -277,11 +278,13 @@ out float vCorePx;
 out float vT;
 out float vAlpha;
 out float vStrength;
+out float vType;
 out float vDashed;
-out float vPulse;
+out float vAnimate;
 out float vArrivalAge;
 out float vDirection;
 out float vSeed;
+out float vFocused;
 out vec3 vColor;
 
 void main() {
@@ -291,8 +294,12 @@ void main() {
   float strength = abs(focus.w);
   float alpha = dorArcVisibility(aArcLength, aType, focus);
   float second = step(2.5, state);
-  float width = (DOR_ARC_WIDTH_MIN + DOR_ARC_WIDTH_SPAN * strength) *
-    mix(1.0, DOR_ARC_SECOND_WIDTH, second);
+  float focused = step(0.5, state) * (1.0 - second);
+  // Make real links legible across partial (0.15–0.29), related (0.30–0.54)
+  // and strong (0.55+) tiers without turning into thick clutter.
+  float width = max(1.15, (DOR_ARC_WIDTH_MIN + DOR_ARC_WIDTH_SPAN * strength) * 1.15) *
+    mix(1.0, DOR_ARC_SECOND_WIDTH, second) *
+    mix(1.0, 1.25, focused);
 
   vec4 c0 = dorProject(aStartHi, aStartLo, aStartElev);
   vec4 c1 = dorProject(aEndHi, aEndLo, aEndElev);
@@ -305,14 +312,12 @@ void main() {
   vec2 scr1 = (c1.xy / c1.w) * 0.5 * uViewport;
   vec2 dir = scr1 - scr0;
   float len = length(dir);
-  // At street zoom a link between cities would be a screen-long line; keep
-  // only links that are local to the viewport, tapering with zoom.
   if (alpha < 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
     return;
   }
   vec2 normal = len > 0.001 ? vec2(-dir.y, dir.x) / len : vec2(0.0, 1.0);
-  float glowWidth = max(width * DOR_ARC_GLOW_WIDTH, width + 1.5);
+  float glowWidth = max(width * DOR_ARC_GLOW_WIDTH + 2.5, width + 5.0);
   vec2 base = mix(scr0, scr1, aCorner.x);
   vec2 pos = base + normal * aCorner.y * glowWidth * 0.5;
   vec4 clip = mix(c0, c1, aCorner.x);
@@ -323,13 +328,15 @@ void main() {
   vT = mix(aT0, aT1, aCorner.x);
   vAlpha = alpha;
   vStrength = strength;
+  vType = aType;
   vDashed = step(1.5, aType);
   vDirection = direction;
+  vFocused = focused;
   vArrivalAge = -1.0;
   for (int eventIndex = 0; eventIndex < 64; eventIndex++) {
     if (uArrivalPulses[eventIndex].x == aLink) vArrivalAge = uTime - uArrivalPulses[eventIndex].y;
   }
-  vPulse = (1.0 - vDashed) * step(0.0, focus.w) * (1.0 - uDropPulses) * (1.0 - uReducedMotion);
+  vAnimate = step(0.0, focus.w) * (1.0 - uDropPulses) * (1.0 - uReducedMotion);
   vSeed = fract(sin(aLink * 3.71) * 43758.5453);
   vColor = uLinkColors[int(aType)];
 }
@@ -340,44 +347,108 @@ precision highp float;
 ${GLSL_CONSTANTS}
 
 uniform float uTime;
+uniform float uDropGlow;
 
 in float vSidePx;
 in float vCorePx;
 in float vT;
 in float vAlpha;
 in float vStrength;
+in float vType;
 in float vDashed;
-in float vPulse;
+in float vAnimate;
 in float vArrivalAge;
 in float vDirection;
 in float vSeed;
+in float vFocused;
 in vec3 vColor;
-
 
 out vec4 outColor;
 
 void main() {
   float d = abs(vSidePx);
-  float halfCore = max(0.35, vCorePx * 0.5);
-  float core = 1.0 - smoothstep(halfCore - 0.6, halfCore + 0.6, d);
-  float glow = exp(-max(0.0, d - halfCore) / (halfCore + 1.6)) * (0.2 + 0.3 * vStrength);
-  float alpha = (core + glow * 0.45) * vAlpha;
+  float halfCore = max(0.55, vCorePx * 0.5);
+  float core = 1.0 - smoothstep(halfCore - 0.55, halfCore + 0.75, d);
+  float glow = exp(-max(0.0, d - halfCore) / (halfCore + 2.4)) *
+    (0.32 + 0.42 * vStrength) * (1.0 - uDropGlow);
 
-  float t = vT;
-  if (vDashed > 0.5 && fract(t * 55.0 + vSeed) > 0.62) alpha = 0.0;
-  if (alpha < 0.004) discard;
+  // Subtle floor visibility lift so partial links (0.15–0.29) stay clear on dark tiles,
+  // while clearly reading as softer than Related (0.30+) and Strong (0.55+) arcs.
+  float visAlpha = clamp(vAlpha * mix(1.38, 1.08, smoothstep(0.15, 0.65, vStrength)), 0.0, 1.0);
+  float baseLine = (core * 0.95 + glow * 0.52) * visAlpha;
 
-  float pulse = 0.0;
-  // Direction says which story acted on the other. UNCLEAR (2) never pulses.
-  if (vPulse > 0.5 && vDirection < 1.5 && vArrivalAge >= 0.0 && vArrivalAge <= 2.0) {
-    float along = vDirection > 0.5 ? 1.0 - vT : vT;
-    float delta = abs(along - vArrivalAge / 2.0);
-    pulse = (1.0 - smoothstep(0.004, 0.025, delta)) * vAlpha;
+  // Pattern encodes relationship kind & partial vs direct strength:
+  // - Thematic (cyan): clean marching dashes
+  // - Partial Causal/Reaction (< 0.30): softly segmented / dotted-bridge line
+  // - Related / Strong Causal & Reaction (>= 0.30): continuous luminous arc
+  float pattern = 1.0;
+  float along = vDirection > 0.5 && vDirection < 1.5 ? 1.0 - vT : vT;
+  if (vDashed > 0.5) {
+    float march = vAnimate > 0.5 ? uTime * 0.32 : 0.0;
+    float f = fract(along * 32.0 - march + vSeed);
+    float dash = smoothstep(0.04, 0.14, f) * (1.0 - smoothstep(0.52, 0.62, f));
+    pattern = dash;
+  } else if (vStrength < 0.30) {
+    // Partially related causal/reaction: unmistakable segmented rhythm with soft bridge.
+    float drift = vAnimate > 0.5 ? uTime * 0.16 : 0.0;
+    float f = fract(along * 26.0 - drift + vSeed);
+    float seg = smoothstep(0.04, 0.14, f) * (1.0 - smoothstep(0.54, 0.66, f));
+    pattern = mix(0.24, 1.0, seg);
   }
 
-  vec3 color = mix(vColor, vec3(1.0), pulse);
-  alpha = max(alpha, pulse);
+  float alpha = baseLine * pattern;
+
+  // Tasteful continuous animation (off when reduced-motion or pulses dropped):
+  float flow = 0.0;
+  float shimmer = 0.0;
+  if (vAnimate > 0.5) {
+    if (vDashed < 0.5 && vDirection < 1.5) {
+      // Directed Causal (amber) or Reaction (magenta): calm traveling light bead(s)
+      float speed = vType < 0.5
+        ? mix(0.18, 0.30, vStrength)
+        : mix(0.22, 0.36, vStrength);
+      float head1 = fract(uTime * speed + vSeed);
+      float dist1 = fract(head1 - along);
+      // Soft comet tail behind the traveling light head
+      float tailLen = vType < 0.5 ? 0.11 : 0.15;
+      float bead1 = exp(-dist1 / tailLen) * smoothstep(0.0, 0.015, dist1 + 0.008) * step(dist1, 0.24);
+      float bead2 = 0.0;
+      if (vStrength >= 0.45) {
+        float head2 = fract(head1 + 0.5);
+        float dist2 = fract(head2 - along);
+        bead2 = exp(-dist2 / tailLen) * smoothstep(0.0, 0.015, dist2 + 0.008) * step(dist2, 0.24);
+      }
+      float bead = max(bead1, bead2);
+      float radial = 1.0 - smoothstep(0.0, halfCore + 2.4, d);
+      flow = bead * radial * mix(0.48, 0.92, smoothstep(0.15, 0.70, vStrength)) * visAlpha;
+    } else {
+      // Mutual / unclear direction or thematic: gentle breathing shimmer along the arc
+      float wave = 0.5 + 0.5 * sin(vT * 11.0 - uTime * 1.45 + vSeed * 6.28318);
+      shimmer = wave * core * 0.28 * visAlpha * pattern;
+    }
+  }
+
+  // Brand-new link arrival sweep (2.2s highlight)
+  float arrival = 0.0;
+  if (vAnimate > 0.5 && vArrivalAge >= 0.0 && vArrivalAge <= 2.2) {
+    float sweep = vArrivalAge / 2.2;
+    float delta = abs(along - sweep);
+    arrival = (1.0 - smoothstep(0.006, 0.045, delta)) *
+      (1.0 - smoothstep(0.0, halfCore + 3.0, d)) * visAlpha;
+  }
+
+  float highlight = clamp(flow + shimmer + arrival, 0.0, 1.0);
+  // Taper subtly right at endpoints so arcs seat cleanly into story dots
+  float endFade = smoothstep(0.0, 0.03, vT) * smoothstep(1.0, 0.97, vT);
+  alpha = max(alpha, highlight * mix(0.75, 1.0, vFocused)) * endFade;
   if (alpha < 0.004) discard;
+
+  vec3 highlightTint = vType < 0.5
+    ? vec3(1.0, 0.96, 0.86)
+    : vType < 1.5
+      ? vec3(1.0, 0.90, 0.98)
+      : vec3(0.88, 0.99, 1.0);
+  vec3 color = mix(vColor, highlightTint, clamp(highlight * 0.85 + core * 0.18, 0.0, 0.92));
   outColor = vec4(color, min(1.0, alpha));
 }
 `;
@@ -401,7 +472,25 @@ out float vRadius;
 out float vAge;
 out float vIntensity;
 out float vDim;
+out float vZoomScale;
+out float vFarSide;
+out vec2 vOutward;
 out vec3 vColor;
+
+vec3 dorMercToUnit(vec2 m) {
+  float lng = (m.x - 0.5) * 6.28318530718;
+  float lat = 2.0 * atan(exp(3.14159265359 * (1.0 - 2.0 * clamp(m.y, 0.001, 0.999)))) - 1.57079632679;
+  float cl = cos(lat);
+  return vec3(cl * cos(lng), cl * sin(lng), sin(lat));
+}
+
+vec2 dorUnitToMerc(vec3 p) {
+  float lng = atan(p.y, p.x);
+  float lat = clamp(asin(clamp(p.z, -0.999, 0.999)), -1.4835, 1.4835);
+  float mx = lng / 6.28318530718 + 0.5;
+  float my = 0.5 - log(tan(0.78539816339 + lat * 0.5)) / 6.28318530718;
+  return vec2(mx, clamp(my, 0.001, 0.999));
+}
 
 void main() {
   float age = uTime - aSpawnAt;
@@ -409,24 +498,79 @@ void main() {
     gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
     return;
   }
+  // Zoom-aware scaling: bold and unmissable at globe view, crisp and proportional when zoomed in.
+  float zoomScale = mix(1.42, 0.72, smoothstep(1.2, 11.0, uZoom));
   float k = clamp(age / DOR_RIPPLE_PULSE, 0.0, 1.0);
   float ease = 1.0 - pow(1.0 - k, 3.0);
   bool pulse = uReducedMotion < 0.5 && age < DOR_RIPPLE_PULSE;
-  float radius = pulse ? 4.0 + ease * (22.0 + 10.0 * aIntensity) : 12.0;
-  float quad = max(12.0, radius) + 5.0;
+  float radius = pulse
+    ? (7.0 + ease * (48.0 + 22.0 * aIntensity)) * zoomScale
+    : 15.0 * zoomScale;
 
   vec4 clip = dorProject(aMercHi, aMercLo, 2.0);
+  float farSide = 0.0;
+  vec2 outward = vec2(0.0, 1.0);
+  vec2 anchorNdc = vec2(0.0);
+  float anchorZ = 0.0;
+
   if (dorClipped(clip)) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
-    return;
+    if (uGlobe < 0.5) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
+      return;
+    }
+    // Far-side arrival on the back hemisphere of the globe:
+    // find the exact visible horizon limb along the great circle from camera center
+    // toward the far-side event, and render an over-the-horizon atmospheric shockwave!
+    vec3 P = dorMercToUnit(aMercHi + aMercLo);
+    float cCosLat = cos(uCameraCenter.y);
+    vec3 C = vec3(cCosLat * cos(uCameraCenter.x), cCosLat * sin(uCameraCenter.x), sin(uCameraCenter.y));
+    vec3 tangent = P - dot(C, P) * C;
+    float tLen = length(tangent);
+    vec3 fallbackAxis = abs(C.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 dirH = tLen > 1e-4 ? tangent / tLen : normalize(cross(C, fallbackAxis));
+
+    float lo = 0.05;
+    float hi = 1.55;
+    for (int iter = 0; iter < 6; iter++) {
+      float mid = 0.5 * (lo + hi);
+      vec3 sMid = cos(mid) * C + sin(mid) * dirH;
+      vec4 cMid = projectTileWithElevation(dorUnitToMerc(sMid), 2.0);
+      if (dorClipped(cMid)) hi = mid;
+      else lo = mid;
+    }
+
+    vec3 sLimb = cos(lo * 0.985) * C + sin(lo * 0.985) * dirH;
+    vec3 sInner = cos(lo * 0.90) * C + sin(lo * 0.90) * dirH;
+    vec4 cLimb = projectTileWithElevation(dorUnitToMerc(sLimb), 2.0);
+    vec4 cInner = projectTileWithElevation(dorUnitToMerc(sInner), 2.0);
+    if (dorClipped(cLimb)) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 0.0);
+      return;
+    }
+    anchorNdc = cLimb.xy / cLimb.w;
+    anchorZ = cLimb.z / cLimb.w;
+    vec2 innerNdc = cInner.xy / cInner.w;
+    vec2 outPx = (anchorNdc - innerNdc) * 0.5 * uViewport;
+    outward = length(outPx) > 0.001 ? normalize(outPx) : vec2(0.0, 1.0);
+    farSide = 1.0;
+    radius = pulse
+      ? (12.0 + ease * (46.0 + 18.0 * aIntensity)) * zoomScale
+      : 18.0 * zoomScale;
+  } else {
+    anchorNdc = clip.xy / clip.w;
+    anchorZ = clip.z / clip.w;
   }
-  vec2 ndc = clip.xy / clip.w;
-  gl_Position = vec4(ndc + aCorner * quad * 2.0 / uViewport, clip.z / clip.w, 1.0);
+
+  float quad = max(20.0 * zoomScale, radius) + (farSide > 0.5 ? 24.0 : 14.0);
+  gl_Position = vec4(anchorNdc + aCorner * quad * 2.0 / uViewport, anchorZ, 1.0);
 
   vLocal = aCorner * quad;
   vRadius = radius;
   vAge = age;
   vIntensity = aIntensity;
+  vZoomScale = zoomScale;
+  vFarSide = farSide;
+  vOutward = outward;
   vDim = 1.0;
   if (aStoryIndex >= 0.0) {
     vec4 focus = texelFetch(uFocusTex, dorTexel(aStoryIndex, uStoryTexWidth), 0);
@@ -453,21 +597,87 @@ in float vRadius;
 in float vAge;
 in float vIntensity;
 in float vDim;
+in float vZoomScale;
+in float vFarSide;
+in vec2 vOutward;
 in vec3 vColor;
 
 uniform float uReducedMotion;
 out vec4 outColor;
 
 void main() {
-  float d = length(vLocal);
-  float ring = 1.0 - smoothstep(0.7, 1.8, abs(d - vRadius));
   float k = clamp(vAge / DOR_RIPPLE_PULSE, 0.0, 1.0);
-  float halo = 1.0 - smoothstep(0.7, 1.8, abs(d - 12.0));
-  float pulse = uReducedMotion < 0.5 ? ring * (1.0 - k) : 0.0;
-  float alpha = max(halo * 0.45, pulse) * (0.55 + 0.45 * vIntensity) * vDim;
-  vec3 color = vColor;
+  float lifeFade = 1.0 - smoothstep(DOR_RIPPLE_LIFE * 0.55, DOR_RIPPLE_LIFE, vAge);
+  float strengthScale = 0.68 + 0.32 * vIntensity;
+
+  if (vFarSide > 0.5) {
+    // Creative over-the-horizon atmospheric shockwave cresting around Earth's limb
+    vec2 tanAxis = vec2(-vOutward.y, vOutward.x);
+    float alongOut = dot(vLocal, vOutward);
+    float alongTan = dot(vLocal, tanAxis);
+    // Curve gently around the planet silhouette
+    float curveOut = alongOut + (alongTan * alongTan) / max(95.0, 155.0 * vZoomScale);
+    if (curveOut < -9.0) discard;
+
+    float horizonMask = smoothstep(-7.5, 2.5, curveOut);
+    float radialDist = length(vec2(max(0.0, curveOut), alongTan * 0.62));
+    float waveWidth = max(1.6, 2.6 * vZoomScale);
+    float crest1 = (1.0 - smoothstep(waveWidth * 0.55, waveWidth * 1.9, abs(radialDist - vRadius))) *
+      (1.0 - k) * horizonMask;
+    float k2 = clamp((vAge - 0.38) / (DOR_RIPPLE_PULSE - 0.38), 0.0, 1.0);
+    float crest2Radius = vRadius * 0.64;
+    float crest2 = vAge > 0.38
+      ? (1.0 - smoothstep(waveWidth * 0.5, waveWidth * 1.6, abs(radialDist - crest2Radius))) *
+        (1.0 - k2) * 0.72 * horizonMask
+      : 0.0;
+
+    // Warm horizon aurora bloom hugging the limb
+    float tanSpread = max(14.0, (18.0 + 26.0 * (1.0 - k)) * vZoomScale);
+    float aurora = exp(-max(0.0, curveOut) / max(6.0, (12.0 + 10.0 * (1.0 - k)) * vZoomScale)) *
+      exp(-(alongTan * alongTan) / (2.0 * tanSpread * tanSpread)) *
+      horizonMask * mix(0.26 * lifeFade, 0.72, 1.0 - k);
+
+    // Crisp beacon on the exact horizon edge pointing toward the far-side event
+    float beacon = exp(-length(vec2(curveOut * 1.2, alongTan * 0.5)) / max(3.5, 5.5 * vZoomScale)) *
+      mix(0.35 * lifeFade, 0.95, 1.0 - k);
+
+    float pulseAlpha = uReducedMotion < 0.5 ? max(crest1, crest2) : 0.0;
+    float alpha = max(max(pulseAlpha, aurora), beacon) * strengthScale * vDim;
+    vec3 color = mix(vColor, vec3(1.0), clamp(beacon * 0.72 + crest1 * 0.45, 0.0, 0.88));
+    if (alpha < 0.004) discard;
+    outColor = vec4(color, min(1.0, alpha));
+    return;
+  }
+
+  // Front-side prominent zoom-scaled dual-wave ripple
+  float d = length(vLocal);
+  float ringThickness = max(1.3, 2.3 * vZoomScale);
+  float ring1 = 1.0 - smoothstep(ringThickness * 0.5, ringThickness * 1.75, abs(d - vRadius));
+  float ring1Glow = exp(-abs(d - vRadius) / max(3.0, 6.0 * vZoomScale)) * 0.42;
+
+  // Secondary echo wave trailing the primary shockwave
+  float echo = 0.0;
+  if (uReducedMotion < 0.5 && vAge > 0.32 && vAge < DOR_RIPPLE_PULSE) {
+    float k2 = clamp((vAge - 0.32) / (DOR_RIPPLE_PULSE - 0.32), 0.0, 1.0);
+    float ease2 = 1.0 - pow(1.0 - k2, 3.0);
+    float r2 = (5.0 + ease2 * (34.0 + 14.0 * vIntensity)) * vZoomScale;
+    echo = (1.0 - smoothstep(ringThickness * 0.45, ringThickness * 1.5, abs(d - r2))) * (1.0 - k2) * 0.78;
+  }
+
+  // Soft radiant core aura during expansion
+  float innerWash = (1.0 - smoothstep(0.0, max(1.0, vRadius), d)) * (1.0 - k) * 0.16;
+
+  // Persistent soft beacon ring after the initial shockwave settles
+  float haloRadius = 13.5 * vZoomScale;
+  float halo = (1.0 - smoothstep(0.8, 2.1, abs(d - haloRadius))) * 0.48 * lifeFade;
+
+  float pulse = uReducedMotion < 0.5 ? max((ring1 + ring1Glow) * (1.0 - k), echo) + innerWash : 0.0;
+  float alpha = max(halo, pulse) * strengthScale * vDim;
+  vec3 color = mix(vColor, vec3(1.0), clamp(ring1 * (1.0 - k) * 0.45, 0.0, 0.65));
+
   if (uReducedMotion < 0.5 && vAge < DOR_RIPPLE_FLASH) {
-    float flash = (1.0 - smoothstep(0.0, DOR_RIPPLE_FLASH, vAge)) * (1.0 - smoothstep(0.0, 7.0, d));
+    float flash = (1.0 - smoothstep(0.0, DOR_RIPPLE_FLASH, vAge)) *
+      (1.0 - smoothstep(0.0, 11.0 * vZoomScale, d));
     // The white spawn flash must respect the same off-thread muting as the
     // ring itself; otherwise a focused view flashes for every article.
     alpha = max(alpha, flash * DOR_RIPPLE_FLASH_ALPHA * vDim);
@@ -664,11 +874,10 @@ void main() {
   vec2 dir = scr1 - scr0;
   float len = length(dir);
   vec2 normal = len > 0.001 ? vec2(-dir.y, dir.x) / len : vec2(0.0, 1.0);
-  float width = (DOR_ARC_WIDTH_MIN + DOR_ARC_WIDTH_SPAN * strength) *
+  float width = max(1.15, (DOR_ARC_WIDTH_MIN + DOR_ARC_WIDTH_SPAN * strength) * 1.15) *
     mix(1.0, DOR_ARC_SECOND_WIDTH, second);
-  // A click should not need pixel-perfect aim: widen the hit corridor by 3 px
-  // on each side, like a touch target.
-  float pickWidth = max(5.0, width + 6.0);
+  // Generous click corridor so clicking any relationship arc feels effortless.
+  float pickWidth = max(11.0, width + 10.0);
   vec2 base = mix(scr0, scr1, aCorner.x);
   vec2 pos = base + normal * aCorner.y * pickWidth * 0.5;
   vec4 clip = mix(c0, c1, aCorner.x);

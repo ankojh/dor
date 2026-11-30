@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { groupLinksByStrength } from "./links";
+import {
+  describeRelationship,
+  groupLinksByStrength,
+  relationshipStrengthTier,
+} from "./links";
 
 type Link = { id: string; strength: number };
 
@@ -47,5 +51,54 @@ describe("groupLinksByStrength", () => {
 
   it("returns no tiers for an empty input", () => {
     expect(groupLinksByStrength([])).toEqual([]);
+  });
+});
+
+describe("relationshipStrengthTier & describeRelationship", () => {
+  it("classifies strong, related, and partial link strengths", () => {
+    expect(relationshipStrengthTier(0.72).id).toBe("strong");
+    expect(relationshipStrengthTier(0.42).id).toBe("related");
+    expect(relationshipStrengthTier(0.21).id).toBe("partial");
+  });
+
+  it("generates a readable explanation with shared topics and places", () => {
+    const desc = describeRelationship({
+      type: 1,
+      direction: 0,
+      strength: 0.5,
+      confidence: 0.75,
+      distanceKm: 505,
+      aTitle: "Spain's People's Party wins regional election",
+      bTitle: "Reaction to Spain's People's Party election win",
+      aPlace: "Madrid",
+      bPlace: "Barcelona",
+      aCategory: "Politics",
+      bCategory: "Politics",
+    });
+    expect(desc.tier.id).toBe("related");
+    expect(desc.summary).toContain("reaction");
+    expect(desc.summary).toContain("Madrid");
+    expect(desc.summary).toContain("Barcelona");
+    expect(desc.summary).toContain("75% model confidence");
+    expect(desc.sharedTopics.map((t) => t.toLowerCase())).toContain("spain");
+    expect(desc.sharedTopics.map((t) => t.toLowerCase())).toContain("election");
+  });
+
+  it("explains partial thematic connections clearly", () => {
+    const desc = describeRelationship({
+      type: 2,
+      direction: 2,
+      strength: 0.19,
+      confidence: 0.62,
+      distanceKm: 12,
+      aTitle: "Premier-elect Jess Wilson sworn in after Victoria vote",
+      bTitle: "Federal Labor reels after Victoria election defeat",
+      aPlace: "Melbourne",
+      bPlace: "Melbourne",
+    });
+    expect(desc.tier.id).toBe("partial");
+    expect(desc.summary).toContain("partially related");
+    expect(desc.summary).toContain("Melbourne");
+    expect(desc.sharedTopics.map((t) => t.toLowerCase())).toContain("victoria");
   });
 });

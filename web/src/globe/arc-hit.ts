@@ -57,14 +57,19 @@ export function arcVisibility(v: ArcVisibility): number {
   const fade = clamp((v.time - v.at) / FOCUS_FADE_SECONDS);
   const alpha = focusOpacity(v.prev) * (1 - fade) + focusOpacity(v.state) * fade;
   const maxKm = ZOOM_LIMITS[v.zoom > 13 ? 3 : v.zoom > 10 ? 2 : v.zoom > 8 ? 1 : 0];
+  // The selected story's own relationship lines never zoom-cull away.
+  const onThread = v.state > 0.5 && v.state < 2.5;
+  const cull = onThread
+    ? 1
+    : (1 - smoothstep(maxKm * 0.8, maxKm, v.length * 0.001)) *
+      (v.zoom > 13 ? smoothstep(STREET_LOW, STREET_HIGH, v.strength) : 1);
   return (
     alpha *
     (v.dimmed ? 0.12 : 1) *
     (ARC_OPACITY_MIN + (ARC_OPACITY_MAX - ARC_OPACITY_MIN) * v.strength) *
     (v.state > 2.5 ? ARC_SECOND_ALPHA_SCALE : 1) *
     (v.state < 0.5 && v.hasFocus ? FOCUS_OFF_THREAD_ALPHA : 1) *
-    (1 - smoothstep(maxKm * 0.8, maxKm, v.length * 0.001)) *
-    (v.zoom > 13 ? smoothstep(STREET_LOW, STREET_HIGH, v.strength) : 1)
+    cull
   );
 }
 
@@ -87,7 +92,9 @@ float dorArcVisibility(float aArcLength, float type, vec4 focus) {
   alpha *= (DOR_ARC_OPACITY_MIN + DOR_ARC_OPACITY_SPAN * strength);
   alpha *= focus.x > 2.5 ? DOR_ARC_SECOND_ALPHA : 1.0;
   alpha *= focus.x < 0.5 && uHasFocus > 0.5 ? DOR_OFF_THREAD_ALPHA : 1.0;
-  return alpha * dorArcZoomVisibility(aArcLength) * dorArcStreetVisibility(strength);
+  // The selected story's own relationship lines never zoom-cull away.
+  float onThread = step(0.5, focus.x) * (1.0 - step(2.5, focus.x));
+  return alpha * mix(dorArcZoomVisibility(aArcLength) * dorArcStreetVisibility(strength), 1.0, onThread);
 }
 `;
 

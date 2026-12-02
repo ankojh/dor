@@ -22,7 +22,13 @@ import {
 } from "./live-data";
 import { greatCirclePoint, mercatorToLngLat } from "./mercator";
 import { RIPPLE_LIFETIME_SECONDS } from "./ripples";
-import { ARC_MIN_STRENGTH, DEFAULT_STRENGTH_FLOOR, categoryColor, linkColor, linkLabel } from "./encoding";
+import {
+  ARC_MIN_STRENGTH,
+  DEFAULT_STRENGTH_FLOOR,
+  categoryColor,
+  linkColor,
+  linkLabel,
+} from "./encoding";
 import { relationshipStrengthTier } from "../ui/links";
 import { clusterStories, type StoryCluster } from "./clusters";
 import { shouldIgnoreGlobeKeys } from "../keyboard";
@@ -256,6 +262,9 @@ export class LiveGlobe {
   private scale: GlobeScale | null = null;
   private match: MatchSummary = { active: false, matched: 0, total: 0 };
   private hoverLink: number | null = null;
+  /** Strongest arc of the focused story; stays emphasised for as long as that story is focused. */
+  private focusEmphasisLink: number | null = null;
+  private displayedHoverLink: number | null = null;
   private hoverRaf: number | null = null;
   private clusters: StoryCluster[] = [];
   private lastClusterZoom = Number.NaN;
@@ -617,7 +626,17 @@ export class LiveGlobe {
         filter: ["==", ["get", "tier"], "mid"],
         paint: {
           "fill-color": ["get", "color"],
-          "fill-opacity": ["interpolate", ["linear"], ["get", "count"], 1, 0.075, 8, 0.12, 40, 0.17],
+          "fill-opacity": [
+            "interpolate",
+            ["linear"],
+            ["get", "count"],
+            1,
+            0.075,
+            8,
+            0.12,
+            40,
+            0.17,
+          ],
         },
       });
       this.map.addLayer({
@@ -1097,21 +1116,83 @@ export class LiveGlobe {
     };
   }
 
-  focusStoryId(storyId: string): void {
+  focusStoryId(storyId: string, options?: { fly?: boolean }): boolean {
     const data = this.data;
     if (!data) {
       // Map/data is still loading (deep link); rebuild applies this once ready.
       this.focusId = storyId;
-      return;
+      return false;
     }
     const index = data.storyById.get(storyId);
-    if (index === undefined) return;
+    if (index === undefined) return false;
     // Re-selecting the same story (an adjacent wire row of the same story)
     // must not refly the camera or re-activate the panel.
-    if (this.focusId === storyId && this.focused) return;
+    if (this.focusId === storyId && this.focused) return true;
     this.focusId = storyId;
     this.focusStartedAt = performance.now();
-    this.applyFocus(index, true);
+    this.applyFocus(index, options?.fly ?? true);
+    return this.focused?.storyId === storyId;
+  }
+
+  /** Fly or jump to a story's thread framing without changing focus state. */
+  flyToStory(storyId: string, options?: { durationMs?: number; instant?: boolean }): boolean {
+    const data = this.data;
+    const mirror = this.mirror;
+    if (!data || !mirror) return false;
+    const index = data.storyById.get(storyId);
+    if (index === undefined) return false;
+    const points = mirror.threadPoints(index, this.secondDegree);
+    if (points.length === 0) return false;
+    const target = this.camera.fitThread(points);
+    this.tiles.prefetch(target.center, target.zoom);
+    if (options?.instant) {
+      this.camera.jumpTo(target);
+    } else {
+      this.camera.flyTo(target, options?.durationMs);
+    }
+    return true;
+  }
+
+  /**
+   * Re-pick the focused story's strongest relationship arc. The emphasis is
+   * persistent while a story is focused, so callers can no longer switch it
+   * off between tour stops; clearing focus is what removes it.
+   */
+  highlightStrongestFocusedLink(_active?: boolean): void {
+    this.focusEmphasisLink = this.computeStrongestFocusedLink();
+    this.syncArcEmphasis();
+  }
+
+  /** Located stories in ranked topStoryIds order. */
+  getRankedStories(): LiveStory[] {
+    if (!this.data) return [];
+    const seen = new Set<string>();
+    const ranked: LiveStory[] = [];
+    for (const id of this.data.topStoryIds) {
+      const index = this.data.storyById.get(id);
+      const entry = index === undefined ? undefined : this.data.stories[index];
+      if (!entry || seen.has(entry.story.id)) continue;
+      seen.add(entry.story.id);
+      ranked.push(entry);
+    }
+    return ranked;
+  }
+
+  /** Remaining located stories not included in ranked topStoryIds. */
+  getTailStories(): LiveStory[] {
+    if (!this.data) return [];
+    const topIds = new Set(this.data.topStoryIds);
+    const tail: LiveStory[] = [];
+    for (const entry of this.data.stories) {
+      if (!entry || topIds.has(entry.story.id)) continue;
+      tail.push(entry);
+    }
+    return tail;
+  }
+
+  /** Whether a located story is currently present on the globe. */
+  hasStory(storyId: string): boolean {
+    return this.data?.storyById.has(storyId) ?? false;
   }
 
   zoomToCluster(cluster: Pick<StoryCluster, "lng" | "lat" | "splitZoom">): void {
@@ -1131,7 +1212,9 @@ export class LiveGlobe {
     this.layer.applyTethers([], []);
     this.labels.setFocus(null);
     this.clearLinkLabels();
-    this.clearHoverLabel();
+    this.hoverLink = null;
+    this.focusEmphasisLink = null;
+    this.syncArcEmphasis(true);
     this.camera.cancel();
     this.focusId = null;
     this.focused = null;
@@ -1194,6 +1277,8 @@ export class LiveGlobe {
     this.updateCountryTint();
     this.updateAggregates();
     this.updateLinkLabels();
+    this.focusEmphasisLink = this.computeStrongestFocusedLink();
+    this.syncArcEmphasis();
     this.updateEdgeMarkers();
     this.options.onFocus?.(this.focused);
     this.emit();
@@ -1330,10 +1415,24 @@ export class LiveGlobe {
     );
   }
 
-  private updateHoverLabel(index: number | null): void {
+  private computeStrongestFocusedLink(): number | null {
+    if (!this.focused) return null;
+    // Only links that actually draw (below ARC_MIN_STRENGTH no line exists).
+    const drawable = this.focused.hud.links.filter((link) => link.strength >= ARC_MIN_STRENGTH);
+    const strongest = drawable.find((link) => !this.linkDimState.get(link.index)) ?? drawable[0];
+    return strongest ? strongest.index : null;
+  }
+
+  private syncArcEmphasis(force = false): void {
+    const effective = this.linesVisible ? (this.hoverLink ?? this.focusEmphasisLink) : null;
+    if (!force && effective === this.displayedHoverLink) return;
+    this.renderArcEmphasis(effective);
+  }
+
+  private renderArcEmphasis(index: number | null): void {
     const source = this.map.getSource(LINK_HOVER_SOURCE) as GeoJSONSource | undefined;
     if (index === null || !this.data) {
-      this.hoverLink = null;
+      this.displayedHoverLink = null;
       this.layer.setHoverLink(null);
       source?.setData({ type: "FeatureCollection", features: [] });
       return;
@@ -1343,7 +1442,7 @@ export class LiveGlobe {
     const type = this.data.init.links.type[index];
     const strength = this.data.init.links.strength[index];
     if (a === undefined || b === undefined || type === undefined || !strength) {
-      this.hoverLink = null;
+      this.displayedHoverLink = null;
       this.layer.setHoverLink(null);
       source?.setData({ type: "FeatureCollection", features: [] });
       return;
@@ -1351,13 +1450,13 @@ export class LiveGlobe {
     const start = this.data.stories[a];
     const end = this.data.stories[b];
     if (!start || !end) {
-      this.hoverLink = null;
+      this.displayedHoverLink = null;
       this.layer.setHoverLink(null);
       source?.setData({ type: "FeatureCollection", features: [] });
       return;
     }
     const mid = greatCirclePoint([start.lng, start.lat], [end.lng, end.lat], 0.5);
-    this.hoverLink = index;
+    this.displayedHoverLink = index;
     this.layer.setHoverLink(index);
     source?.setData({
       type: "FeatureCollection",
@@ -1374,8 +1473,14 @@ export class LiveGlobe {
     });
   }
 
+  private updateHoverLabel(index: number | null): void {
+    this.hoverLink = index;
+    this.syncArcEmphasis();
+  }
+
   private clearHoverLabel(): void {
-    this.updateHoverLabel(null);
+    this.hoverLink = null;
+    this.syncArcEmphasis();
   }
 
   private readonly onZoom = (): void => {
@@ -1440,9 +1545,8 @@ export class LiveGlobe {
       const projected = this.map.project([cluster.lng, cluster.lat]);
       const dist = Math.hypot(projected.x - x, projected.y - y);
       // Match the soft organic hexagon footprint cleanly, scaled by story volume.
-      const hitRadius = padPx >= 10
-        ? Math.max(16, cluster.radiusPx * 1.15)
-        : Math.max(14, cluster.radiusPx * 1.0);
+      const hitRadius =
+        padPx >= 10 ? Math.max(16, cluster.radiusPx * 1.15) : Math.max(14, cluster.radiusPx * 1.0);
       if (dist > hitRadius) continue;
       const score = dist;
       if (!best || score < best.score) {
@@ -1728,7 +1832,13 @@ export class LiveGlobe {
     if (!source || !hexSource) return;
     const hasStories = (this.data?.stories.length ?? 0) > 0;
     const showHexes = !this.focused && hasStories;
-    for (const layerId of [HEX_OUTER_LAYER, HEX_MID_LAYER, HEX_LAYER, HEX_GLOW_LAYER, AGG_COUNT_LAYER]) {
+    for (const layerId of [
+      HEX_OUTER_LAYER,
+      HEX_MID_LAYER,
+      HEX_LAYER,
+      HEX_GLOW_LAYER,
+      AGG_COUNT_LAYER,
+    ]) {
       if (this.map.getLayer(layerId)) {
         this.map.setLayoutProperty(layerId, "visibility", showHexes ? "visible" : "none");
       }
@@ -1911,8 +2021,16 @@ export class LiveGlobe {
   zoomOut(): void {
     this.map.zoomOut();
   }
-  resetView(): void {
-    this.camera.flyTo(DEFAULT_VIEW);
+  resetView(options?: { durationMs?: number; instant?: boolean }): void {
+    if (options?.instant) {
+      this.camera.jumpTo(DEFAULT_VIEW);
+    } else {
+      this.camera.flyTo(DEFAULT_VIEW, options?.durationMs);
+    }
+  }
+
+  cancelCamera(): void {
+    this.camera.cancel();
   }
 
   /** Zoom rail: anchor on the focused story, otherwise the screen centre. */
@@ -1925,9 +2043,18 @@ export class LiveGlobe {
     this.camera.flyTo({ center, zoom: targetZoom, bearing: 0, pitch: 0 });
   }
 
-  flyTo(center: [number, number], zoom: number): void {
+  flyTo(
+    center: [number, number],
+    zoom: number,
+    options?: { durationMs?: number; instant?: boolean },
+  ): void {
     this.tiles.prefetch(center, zoom);
-    this.camera.flyTo({ center, zoom, bearing: 0, pitch: 0 });
+    const target = { center, zoom, bearing: 0, pitch: 0 };
+    if (options?.instant) {
+      this.camera.jumpTo(target);
+    } else {
+      this.camera.flyTo(target, options?.durationMs);
+    }
   }
 
   setCoastlineVisible(visible: boolean): void {
@@ -1959,8 +2086,12 @@ export class LiveGlobe {
     if (!this.ready) return;
     if (!visible) {
       this.clearLinkLabels();
-      this.clearHoverLabel();
-    } else this.updateLinkLabels();
+      this.hoverLink = null;
+      this.syncArcEmphasis(true);
+    } else {
+      this.updateLinkLabels();
+      this.syncArcEmphasis(true);
+    }
     this.map.setLayoutProperty(
       LINK_LABEL_LAYER,
       "visibility",

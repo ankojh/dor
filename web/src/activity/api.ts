@@ -134,8 +134,10 @@ export async function fetchActivityPage(
   params: {
     tail?: boolean;
     cursor?: string;
+    since?: string;
     stage?: string;
     outcome?: string;
+    story?: string;
     q?: string;
     limit?: number;
   },
@@ -145,8 +147,10 @@ export async function fetchActivityPage(
     `/api/activity${queryString({
       tail: params.tail ? 1 : undefined,
       cursor: params.cursor,
+      since: params.since,
       stage: params.stage,
       outcome: params.outcome,
+      story: params.story,
       q: params.q,
       limit: params.limit,
     })}`,

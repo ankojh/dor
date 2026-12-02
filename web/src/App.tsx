@@ -1,6 +1,6 @@
 import { StatePanel } from "./ui/state-panel";
 import { StartFresh, readSince } from "./ui/start-fresh";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import type { Category, Link, Precision, Role, WireRow } from "./gen/dor/v1/dor_pb";
 import { afterShellPaint } from "./globe/load";
@@ -14,6 +14,30 @@ import {
 } from "./globe/selection";
 import { TtlLruCache, LatestRequest } from "./text-cache";
 import { BriefLoader, type BriefProvenance, type StoryText } from "./brief";
+import { createCameraOwner } from "./demo/camera-owner";
+import {
+  createTourController,
+  INITIAL_TOUR_STATE,
+  type TourStartResult,
+  type TourState,
+} from "./demo/tour";
+import {
+  createFollowController,
+  FOLLOW_PLACED_ZOOM,
+  INITIAL_FOLLOW_STATE,
+  type FollowState,
+} from "./demo/follow";
+import { FollowControl } from "./demo/FollowControl";
+import {
+  FirstRunHint,
+  loadFirstRunHintDismissed,
+  saveFirstRunHintDismissed,
+} from "./demo/FirstRunHint";
+import { FollowTicker } from "./demo/FollowTicker";
+import { TourCaption, TourHandoffToast } from "./demo/TourCaption";
+import { TourControl } from "./demo/TourControl";
+import { attachTourInterrupt } from "./demo/tour-interrupt";
+import { loadTourPins, MAX_TOUR_PINS, saveTourPins, toggleTourPin } from "./demo/tour-pins";
 import { LruCache } from "./worker/lru";
 import type { LiveStory, StorySummary } from "./globe/live-data";
 import { ARC_MIN_STRENGTH, DEFAULT_STRENGTH_FLOOR, categoryColor, categoryLabel } from "./globe/encoding";
@@ -671,6 +695,16 @@ export function App() {
   const [alertList, setAlertList] = createSignal<AlertRecord[]>([]);
   const [alertsOpen, setAlertsOpen] = createSignal(false);
   const [sidePanelOpen, setSidePanelOpen] = createSignal(false);
+  const cameraOwner = createCameraOwner();
+  const [tourState, setTourState] = createSignal<TourState>(INITIAL_TOUR_STATE);
+  const [followState, setFollowState] = createSignal<FollowState>(INITIAL_FOLLOW_STATE);
+  const [tourPins, setTourPins] = createSignal<string[]>(loadTourPins());
+  const [firstRunHintDismissed, setFirstRunHintDismissed] = createSignal(
+    loadFirstRunHintDismissed(),
+  );
+  const [firstRunHintReopened, setFirstRunHintReopened] = createSignal(false);
+  const [tourHandoffVisible, setTourHandoffVisible] = createSignal(false);
+  let tourHandoffTimer: ReturnType<typeof setTimeout> | null = null;
   const [wireOpen, setWireOpen] = createSignal(true);
   const [ntfyCopied, setNtfyCopied] = createSignal<string | null>(null);
   const [alertDraftPrompt, setAlertDraftPrompt] = createSignal("");
@@ -747,6 +781,7 @@ export function App() {
   let suppressSearchOpen = false;
   let alertsDialog!: HTMLDivElement;
   let alertsReturnFocus: HTMLElement | null = null;
+  let hintTriggerButton: HTMLButtonElement | undefined;
   let inertObserver: MutationObserver | null = null;
   let ntfyCopyTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInitialStory = initialHash.get("story") ?? initialQuery.get("story");
@@ -1296,6 +1331,13 @@ export function App() {
           return update ? { ...item, row: mergeWireRow(item.row, update.row) } : item;
         }),
       );
+    }
+    if (!hydrated) {
+      for (const row of rows) {
+        if (Number(row.at) >= 0 && row.articleId) {
+          followController.onWireRow({ articleId: row.articleId, storyId: row.storyId });
+        }
+      }
     }
     if (!hydrated && chimeCategories.length > 0) {
       for (const cat of chimeCategories) newsChime.play(cat);
@@ -2069,6 +2111,16 @@ export function App() {
               displayIndex: row.displayIndex,
             }));
         },
+        // Diagnostics tour inspection hook.
+        tour: {
+          start: (pinnedIds?: readonly string[]) => startTour(pinnedIds),
+          stop: () => stopTour(),
+          pause: () => pauseTour(),
+          resume: () => resumeTour(),
+          get state() {
+            return tourState();
+          },
+        },
       };
     }
     void (async () => {
@@ -2078,15 +2130,27 @@ export function App() {
       // session. Establish it before reading alerts or opening the socket.
       await ensureSession();
       if (disposed) return;
+      const runMode =
+        initialQuery.get("perf") === "1"
+          ? "perf"
+          : initialQuery.get("wirefixture") === "1"
+            ? "wirefixture"
+            : initialQuery.get("mock") === "1"
+              ? "mock"
+              : "live";
       void loadAlerts();
       void loadHistogram();
+      if (runMode === "live") void followController.probeAvailability();
       histogramTimer = setInterval(() => void loadHistogram(), 60_000);
       const { LiveGlobe } = await import("./globe/runtime");
       if (disposed) return;
       liveGlobe = new LiveGlobe(mapContainer, {
         onArrivalHover: setArrivalHover,
         onClusterHover: handleClusterHover,
-        onState: setGlobe,
+        onState: (next) => {
+          setGlobe(next);
+          followController.onGlobeUpdate();
+        },
         onFocus: createFocusHandler<FocusDetails>(setFocus, (details) => {
           if (details) {
             pendingInitialStory = null;
@@ -2168,14 +2232,7 @@ export function App() {
       worker.postMessage({
         type: "start",
         since: since(),
-        mode:
-          initialQuery.get("perf") === "1"
-            ? "perf"
-            : initialQuery.get("wirefixture") === "1"
-              ? "wirefixture"
-              : initialQuery.get("mock") === "1"
-                ? "mock"
-                : "live",
+        mode: runMode,
       });
       const frame = (): void => {
         if (disposed) return;
@@ -2199,6 +2256,7 @@ export function App() {
     };
     const onTimeVisibility = (): void => {
       if (document.visibilityState === "visible") refreshTime();
+      followController.setVisible(!document.hidden);
     };
     refreshTime();
     window.addEventListener("focus", refreshTime);
@@ -2248,6 +2306,14 @@ export function App() {
           setSearchOpen(false);
           return;
         }
+        if (firstRunHintVisible()) {
+          event.preventDefault();
+          const active = document.activeElement;
+          const insideCard =
+            active instanceof HTMLElement && Boolean(active.closest("#first-run-hint"));
+          dismissFirstRunHint(insideCard || active === null || active === document.body);
+          return;
+        }
         if (sidePanelOpen()) {
           event.preventDefault();
           clearFocus();
@@ -2289,6 +2355,9 @@ export function App() {
       if (clockTimer !== null) clearInterval(clockTimer);
       if (histogramTimer !== null) clearInterval(histogramTimer);
       if (flushTimer !== null) clearTimeout(flushTimer);
+      dismissTourHandoff();
+      tourController.dispose();
+      followController.dispose();
       briefs.dispose();
       if (hashTimer !== null) clearTimeout(hashTimer);
       if (ntfyCopyTimer !== null) clearTimeout(ntfyCopyTimer);
@@ -2304,11 +2373,12 @@ export function App() {
       row.kind === "article" ? [{ key: row.key, storyId: row.item.row.storyId, displayIndex }] : [],
     );
 
-  const focusStory = (storyId: string): void => {
+  const focusStory = (storyId: string, options?: { fly?: boolean }): boolean => {
     // Adjacent rows of the same story only move the selection; they must not
     // refocus the globe, refly the camera, or reload the panel.
-    if (!storyId || focus()?.storyId === storyId) return;
-    liveGlobe?.focusStoryId(storyId);
+    if (!storyId) return false;
+    if (focus()?.storyId === storyId) return true;
+    return liveGlobe?.focusStoryId(storyId, options) ?? false;
   };
 
   // Fill a missing selection for the focused story once rows exist (deep link
@@ -2387,6 +2457,186 @@ export function App() {
     setSelectedLink(null);
     setSidePanelOpen(false);
   };
+
+  const dismissTourHandoff = (): void => {
+    if (tourHandoffTimer !== null) {
+      clearTimeout(tourHandoffTimer);
+      tourHandoffTimer = null;
+    }
+    setTourHandoffVisible(false);
+  };
+
+  const showTourHandoff = (): void => {
+    dismissTourHandoff();
+    setTourHandoffVisible(true);
+    tourHandoffTimer = setTimeout(() => {
+      tourHandoffTimer = null;
+      setTourHandoffVisible(false);
+    }, 3000);
+  };
+
+  const prefersReducedMotion = (): boolean =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const tourController = createTourController({
+    cameraOwner,
+    onStateChange: (next) => {
+      setTourState(next);
+      if (next.active) {
+        dismissTourHandoff();
+      } else if (next.phase === "done" && next.lastEndReason === "completed") {
+        showTourHandoff();
+      }
+    },
+    actions: {
+      getRankedStories: () => liveGlobe?.getRankedStories() ?? globe().topStories,
+      getTailStories: () => liveGlobe?.getTailStories() ?? [],
+      flyToStop: (stop, options) => liveGlobe?.flyToStory(stop.storyId, options) ?? false,
+      focusStop: (storyId) => focusStory(storyId, { fly: false }),
+      highlightStrongestArc: (active) => liveGlobe?.highlightStrongestFocusedLink(active),
+      clearFocus: () => {
+        if (focus() || sidePanelOpen()) clearFocus();
+      },
+      returnToGlobalView: (options) => liveGlobe?.resetView(options),
+      cancelCamera: () => liveGlobe?.cancelCamera(),
+      prefersReducedMotion,
+    },
+  });
+
+  const followController = createFollowController({
+    cameraOwner,
+    onStateChange: setFollowState,
+    actions: {
+      flyToCoordinates: (coords, options) =>
+        liveGlobe?.flyTo([coords.lon, coords.lat], FOLLOW_PLACED_ZOOM, options),
+      focusStory: (storyId, options) => {
+        if (options.instant) {
+          const moved = liveGlobe?.flyToStory(storyId, { instant: true }) ?? false;
+          const focused = focusStory(storyId, { fly: false });
+          if (focused) setSidePanelOpen(true);
+          return moved || focused;
+        }
+        const alreadyFocused = focus()?.storyId === storyId;
+        const focused = focusStory(storyId);
+        if (focused) {
+          if (alreadyFocused) liveGlobe?.flyToStory(storyId);
+          setSidePanelOpen(true);
+        }
+        return focused;
+      },
+      hasStory: (storyId) => liveGlobe?.hasStory(storyId) ?? false,
+      findWireStoryId: (articleId) => {
+        const live = wireRows().find((item) => item.row.articleId === articleId && item.row.storyId);
+        if (live) return live.row.storyId;
+        const queued = pendingWire.find((item) => item.row.articleId === articleId && item.row.storyId);
+        return queued?.row.storyId ?? null;
+      },
+      cancelCamera: () => liveGlobe?.cancelCamera(),
+      prefersReducedMotion,
+    },
+  });
+
+  const tourPreview = createMemo(() => {
+    globe();
+    return tourController.previewStops(tourPins());
+  });
+  const activeTourPinCount = createMemo(() => {
+    globe();
+    return tourPins().filter((id) => liveGlobe?.hasStory(id) ?? false).length;
+  });
+
+  const toggleStoryTourPin = (storyId: string): void => {
+    const current = tourPins();
+    const base = current.includes(storyId)
+      ? current
+      : current.filter((id) => liveGlobe?.hasStory(id) ?? false);
+    const result = toggleTourPin(base, storyId);
+    if (result.limitReached) return;
+    saveTourPins(result.pins);
+    setTourPins(result.pins);
+  };
+
+  const clearTourPins = (): void => {
+    saveTourPins([]);
+    setTourPins([]);
+  };
+
+  const startTour = (pinnedIds: readonly string[] = tourPins()): TourStartResult =>
+    tourController.startTour(pinnedIds);
+  const stopTour = (): void => tourController.stopTour();
+  const pauseTour = (): void => tourController.pauseTour();
+  const resumeTour = (): void => tourController.resumeTour();
+
+  const firstRunHintVisible = createMemo(
+    () => firstRunHintReopened() || (!firstRunHintDismissed() && globe().ready),
+  );
+  const dismissFirstRunHint = (returnFocus = false): void => {
+    saveFirstRunHintDismissed();
+    setFirstRunHintDismissed(true);
+    setFirstRunHintReopened(false);
+    if (returnFocus) {
+      queueMicrotask(() => {
+        if (hintTriggerButton?.isConnected) {
+          hintTriggerButton.focus({ preventScroll: true });
+        }
+      });
+    }
+  };
+  const toggleFirstRunHint = (): void => {
+    if (firstRunHintVisible()) {
+      dismissFirstRunHint();
+      return;
+    }
+    setLayersOpen(false);
+    setFilterPanelOpen(false);
+    setStatusOpen(false);
+    setFirstRunHintReopened(true);
+  };
+
+  const hideFirstRunHintForSession = (): void => {
+    setFirstRunHintDismissed(true);
+    setFirstRunHintReopened(false);
+  };
+
+  // Hide the first-run hint for this session (including when reopened via "?")
+  // whenever a story sheet opens/changes or Follow becomes active while the hint
+  // is currently visible, so the phone hint sheet never covers the story panel or
+  // follow ticker without persisting a dismissal the user didn't choose.
+  const openStoryKey = createMemo(() =>
+    sidePanelOpen() ? (focus()?.storyId ?? selectedArticle() ?? "__open__") : null,
+  );
+  const followActive = createMemo(() => followState().active);
+  let prevOpenStoryKey: string | null = null;
+  let prevFollowActive = false;
+  createEffect(() => {
+    const storyKey = openStoryKey();
+    const following = followActive();
+    const storyOpened = storyKey !== null && storyKey !== prevOpenStoryKey;
+    const followStarted = following && !prevFollowActive;
+    prevOpenStoryKey = storyKey;
+    prevFollowActive = following;
+    if ((storyOpened || followStarted) && untrack(firstRunHintVisible)) {
+      hideFirstRunHintForSession();
+    }
+  });
+  const startTourFromHint = (): void => {
+    const result = startTour();
+    if (result.ok) dismissFirstRunHint();
+  };
+
+  createEffect(() => {
+    if (!tourState().active) return;
+    const detach = attachTourInterrupt({
+      onInterrupt: () => tourController.stopTour("interrupted"),
+      onTogglePause: () => {
+        if (tourState().paused) tourController.resumeTour();
+        else tourController.pauseTour();
+      },
+    });
+    onCleanup(detach);
+  });
 
   const goLive = (): void => {
     setNow(Date.now());
@@ -2724,6 +2974,21 @@ export function App() {
           </div>
         </Show>
         <div class="right">
+          <TourControl
+            active={tourState().active}
+            eligible={tourPreview().eligible}
+            disabledReason={tourPreview().reason}
+            storedPinCount={tourPins().length}
+            activePinCount={activeTourPinCount()}
+            onStart={() => startTour()}
+            onStop={() => stopTour()}
+            onClearPins={clearTourPins}
+          />
+          <FollowControl
+            state={followState()}
+            onStart={() => followController.startFollow()}
+            onCancel={() => followController.cancelFollow()}
+          />
           <button
             class="chip"
             aria-expanded={filterPanelOpen()}
@@ -2779,6 +3044,20 @@ export function App() {
             <Show when={alertToasts().length > 0}>
               <span class="badge">{alertToasts().length}</span>
             </Show>
+          </button>
+          <button
+            ref={(el) => {
+              hintTriggerButton = el;
+            }}
+            type="button"
+            class="ibtn hint-trigger"
+            aria-expanded={firstRunHintVisible()}
+            aria-controls="first-run-hint"
+            title="About Dor and globe legend"
+            aria-label="About Dor and globe legend"
+            onClick={toggleFirstRunHint}
+          >
+            ?
           </button>
         </div>
       </AppHeader>
@@ -4111,6 +4390,26 @@ export function App() {
         <Show when={globe().tileFailed}>
           <span class="tile-failed-chip">Basemap offline · live layers only</span>
         </Show>
+        <TourCaption
+          state={tourState()}
+          onPause={pauseTour}
+          onResume={resumeTour}
+          onStop={stopTour}
+        />
+        <TourHandoffToast visible={tourHandoffVisible()} onDismiss={dismissTourHandoff} />
+        <FollowTicker
+          state={followState()}
+          onCancel={() => followController.cancelFollow()}
+          onFollowNext={() => followController.startFollow()}
+        />
+        <FirstRunHint
+          visible={firstRunHintVisible()}
+          focusOnOpen={firstRunHintReopened()}
+          tourEligible={tourPreview().eligible}
+          tourDisabledReason={tourPreview().reason}
+          onStartTour={startTourFromHint}
+          onDismiss={dismissFirstRunHint}
+        />
         <span class="attrib mono">
           © OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors · GDELT
         </span>
@@ -4140,9 +4439,35 @@ export function App() {
           />
           <div class="side-panel-bar">
             <span class="cap">Selected {focus() ? "story" : "article"}</span>
-            <button class="text-btn" aria-label="Close story details" onClick={clearFocus}>
-              Close ×
-            </button>
+            <div class="side-panel-actions">
+              <Show when={focus()}>
+                {(details) => {
+                  const pinned = () => tourPins().includes(details().storyId);
+                  const atLimit = () => !pinned() && activeTourPinCount() >= MAX_TOUR_PINS;
+                  return (
+                    <button
+                      type="button"
+                      class="chip tour-pin-btn"
+                      aria-pressed={pinned()}
+                      disabled={atLimit()}
+                      title={
+                        pinned()
+                          ? "Pinned to tour — click to remove"
+                          : atLimit()
+                            ? `Tour pin limit reached (${MAX_TOUR_PINS} of ${MAX_TOUR_PINS}) — unpin a story or clear pins from the Tour menu`
+                            : "Pin this story to appear first in the next tour"
+                      }
+                      onClick={() => toggleStoryTourPin(details().storyId)}
+                    >
+                      {pinned() ? "Pinned to tour" : "Pin to tour"}
+                    </button>
+                  );
+                }}
+              </Show>
+              <button class="text-btn" aria-label="Close story details" onClick={clearFocus}>
+                Close ×
+              </button>
+            </div>
           </div>
           <div class="detail-scroll">
             <Show

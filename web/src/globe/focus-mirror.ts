@@ -247,6 +247,32 @@ export class FocusMirror {
     return this.litStories.has(storyIndex);
   }
 
+  /** Read-only thread coordinates for camera framing without mutating focus state. */
+  threadPoints(index: number, secondDegree: boolean): [number, number][] {
+    if (index < 0 || index >= this.storyCapacity || this.storyActive[index] === 0) return [];
+    const ring1 = new Set<number>();
+    for (let edge = this.adjStart[index]!; edge < this.adjStart[index + 1]!; edge++) {
+      ring1.add(this.adjList[edge]!);
+    }
+    const points: [number, number][] = [[this.storyLng[index]!, this.storyLat[index]!]];
+    for (const story of ring1) {
+      points.push([this.storyLng[story]!, this.storyLat[story]!]);
+    }
+    if (secondDegree) {
+      const secondStories = new Set<number>();
+      for (const story of ring1) {
+        for (let edge = this.adjStart[story]!; edge < this.adjStart[story + 1]!; edge++) {
+          const other = this.adjList[edge]!;
+          if (other !== index && !ring1.has(other)) secondStories.add(other);
+        }
+      }
+      for (const story of secondStories) {
+        points.push([this.storyLng[story]!, this.storyLat[story]!]);
+      }
+    }
+    return points;
+  }
+
   focus(index: number | null, secondDegree: boolean, nowSec: number): FocusMirrorResult {
     const nextStories = new Map<number, number>();
     const nextLinks = new Map<number, number>();

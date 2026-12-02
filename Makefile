@@ -13,7 +13,7 @@ COMPOSE := docker compose -f deploy/docker-compose.yml
 ENV_FILE := $(ROOT)/.env
 LOAD_ENV = set -a; [ -f "$(ENV_FILE)" ] && . "$(ENV_FILE)"; set +a;
 
-.PHONY: help build go-build run test test-race vet proto proto-check proto-golden web-install web-dev web-lint web-format-check web-typecheck web-test web-build dev dev-photon dev-down dev-reset ci test-echo-restart clean eval eval-collect eval-label llm-smoke sources-check replay
+.PHONY: help build go-build run test test-race vet proto proto-check proto-golden web-install web-dev web-lint web-format-check web-typecheck web-test web-build dev dev-photon dev-down dev-reset ci test-echo-restart clean eval eval-collect eval-label llm-smoke sources-check demo-check replay
 
 help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -111,6 +111,9 @@ llm-smoke: ## Verify Claude prompt caching; skips without ANTHROPIC_API_KEY
 
 sources-check: ## Fetch and verify every source in the seed list (network; JSON on stdout)
 	$(GO) run ./tools/feedcheck -sources deploy/sources/sources.yaml
+
+demo-check: ## Read-only preflight check that the local stack is ready to demo
+	$(GO) run ./tools/democheck $(DEMO_CHECK_ARGS)
 
 clean: ## Remove build outputs
 	rm -rf $(BIN) $(WEB)/dist

@@ -179,6 +179,34 @@ The page reads real series; anything absent is shown as `—` and a banner names
 the missing surface. It does not synthesise a rate, percentile, budget or
 source state.
 
+## Before a demo
+
+Run the read-only preflight check once the local stack (`make dev`, `make run`,
+and `make web-dev`) is up:
+
+```bash
+make demo-check
+```
+
+`tools/democheck` issues only `GET` requests (it never mutates state or calls
+`/api/ops/control`) and prints one `[GO]`, `[WARN]`, or `[NO-GO]` line per
+check:
+
+1. **agents healthy** (`GET :8091/healthz`) — all agents running and NATS connected.
+2. **gateway up** (`GET :8080/api/health`) — HTTP 200.
+3. **fresh arrivals** (`GET :8080/api/activity?tail=1&outcome=completed&limit=1` across `publisher-enrich` and `publisher-story`) — newest publish within `-max-age` (default `10m`).
+4. **activity capture** (from `/api/activity` coverage) — warns (never `NO-GO`) when capture or durable storage is off and **Follow an arrival** will be disabled.
+5. **tour material** (`GET :8080/api/stories?limit=50`) — at least `-min-stories` (default `5`) located stories across `-min-categories` (default `3`) categories.
+6. **model budget** (`GET :8080/api/ops`, falling back to `:8091/api/ops`) — `NO-GO` when shedding or at cap, `WARN` above `-budget-warn-ratio` (default `0.70`) or when supervisor/budget telemetry is unavailable.
+7. **web reachable** (`GET :5173/`) — HTTP 200.
+
+Exits `0` when no check is `NO-GO` (including with warnings) and `1` otherwise.
+Override defaults via `DEMO_CHECK_ARGS`, for example:
+
+```bash
+make demo-check DEMO_CHECK_ARGS="-gateway http://127.0.0.1:8080 -web http://127.0.0.1:5173 -max-age 15m"
+```
+
 ## Supervisor
 
 The Supervisor is enabled by default in every process that selects at least

@@ -369,7 +369,7 @@ async function pollHealth(): Promise<void> {
       }>;
       source_count?: number;
       healthy_sources?: number;
-      intake?: { paused?: boolean };
+      intake?: { paused?: boolean; control?: boolean };
     };
     const list = Array.isArray(payload.sources) ? payload.sources : [];
     const stateOf = (source: NonNullable<typeof payload.sources>[number]): string =>
@@ -392,6 +392,7 @@ async function pollHealth(): Promise<void> {
           ? `${sourcesOk}/${sourcesTotal} sources healthy`
           : "health endpoint reachable",
       intakePaused: payload.intake?.paused === true,
+      intakeControl: payload.intake?.control === true,
     };
   } catch {
     health = { ok: null, sourcesOk: 0, sourcesTotal: 0, detail: "health unavailable" };

@@ -27,6 +27,8 @@ export type SourceHealth = {
   detail: string;
   /** True while news intake is paused on the server (no new articles, no jev spend). */
   intakePaused?: boolean;
+  /** True when this gateway lets the globe page pause/resume intake. */
+  intakeControl?: boolean;
 };
 
 export type WorkerStatus = {

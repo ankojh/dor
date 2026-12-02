@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -657,6 +658,9 @@ func runOnce(args []string) (resultErr error) {
 				EncryptionKey: pushEncryptionKey,
 				Delivery:      pushSender != nil,
 			},
+			// The globe's Pause jev button is on for a loopback gateway (the
+			// local default) and off for a public one unless explicitly set.
+			IntakeControl: envBoolOr("DOR_INTAKE_UI_CONTROL", loopbackAddr(cfg.gatewayAddr)),
 		}
 		if dbStore != nil {
 			gwCfg.Store = dbStore
@@ -952,4 +956,17 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// loopbackAddr reports whether a listen address binds only to loopback.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

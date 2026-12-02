@@ -2540,14 +2540,40 @@ export function App() {
 
   // Paused intake (server-side, no jev spend) means nothing new will arrive:
   // Follow next has nothing to follow, so it is disabled with that reason.
-  const intakePaused = createMemo(() => health().intakePaused === true);
+  // A local value bridges the gap between a click and the next 15 s health
+  // poll; it clears once the server agrees.
+  const [intakeLocal, setIntakeLocal] = createSignal<boolean | null>(null);
+  const [intakeBusy, setIntakeBusy] = createSignal(false);
+  const [intakeError, setIntakeError] = createSignal<string | null>(null);
+  const intakePaused = createMemo(() => intakeLocal() ?? health().intakePaused === true);
+  createEffect(() => {
+    const local = intakeLocal();
+    if (local !== null && (health().intakePaused === true) === local) setIntakeLocal(null);
+  });
+  const toggleIntake = async (): Promise<void> => {
+    if (intakeBusy()) return;
+    const next = !intakePaused();
+    setIntakeBusy(true);
+    setIntakeError(null);
+    try {
+      const payload = await apiJson<{ paused: boolean }>("/api/intake", {
+        method: "POST",
+        body: JSON.stringify({ paused: next }),
+      });
+      setIntakeLocal(payload.paused);
+    } catch (error) {
+      setIntakeError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIntakeBusy(false);
+    }
+  };
   const followControlState = createMemo<FollowState>(() =>
     intakePaused() && !followState().active
       ? {
           ...followState(),
           phase: "unavailable",
           unavailableReason:
-            "News intake is paused: showing stored stories with no model spend. Resume it from /ops or with make resume.",
+            "jev is paused: no new articles and no model spend, so there is nothing to follow. Click Resume jev for live arrivals.",
         }
       : followState(),
   );
@@ -2847,13 +2873,13 @@ export function App() {
           <span class="app-connection-label">{liveLabel().charAt(0) + liveLabel().slice(1).toLowerCase()}
           {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span></span>
         </button>
-        <Show when={intakePaused()}>
+        <Show when={!health().intakeControl && intakePaused()}>
           <span
             class="pill pill--warn intake-paused-pill"
             role="status"
-            title="News intake is paused: no new articles and no model spend. Stored stories and relationships stay on the globe."
+            title="jev is paused: no new articles and no model spend. Stored stories and relationships stay on the globe."
           >
-            Intake paused
+            jev paused
           </span>
         </Show>
         <label class={`search ${searchFocused() ? "focused" : ""}`}>
@@ -3010,6 +3036,24 @@ export function App() {
             onStop={() => stopTour()}
             onClearPins={clearTourPins}
           />
+          <Show when={health().intakeControl || intakeLocal() !== null}>
+            <button
+              type="button"
+              class={`chip intake-toggle${intakePaused() ? " is-paused" : ""}`}
+              aria-pressed={intakePaused()}
+              disabled={intakeBusy()}
+              title={
+                intakeError()
+                  ? `Could not switch jev: ${intakeError()}`
+                  : intakePaused()
+                    ? "jev is paused: no new articles and no model spend. Stored stories and relationships stay on the globe. Click to resume live news."
+                    : "Pause jev: stop new articles and every jev call. Stored stories and relationships stay on the globe."
+              }
+              onClick={() => void toggleIntake()}
+            >
+              {intakePaused() ? "Resume jev" : "Pause jev"}
+            </button>
+          </Show>
           <FollowControl
             state={followControlState()}
             onStart={() => followController.startFollow()}

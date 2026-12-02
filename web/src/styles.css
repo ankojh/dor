@@ -5091,3 +5091,10 @@ details[open] > summary {
     padding-top: 2px;
   }
 }
+
+/* Pause jev toggle (news intake). Paused reads as a warning state. */
+.chip.intake-toggle.is-paused {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: var(--warn-bg);
+}

@@ -124,6 +124,9 @@ type Config struct {
 	// Ops mounts /ops, /api/ops, the narrow runtime controls and the
 	// wrong-link report queue. Nil serves only the gateway endpoints.
 	Ops *ops.HTTP
+	// IntakeControl lets the globe page pause/resume news intake (and so all
+	// jev spend) through POST /api/intake. Keep it off for public gateways.
+	IntakeControl bool
 }
 
 // Server is one gateway replica.
@@ -226,6 +229,7 @@ func New(cfg Config) (*Server, error) {
 	mux.Handle("POST /api/alerts/{id}/mute", s.alertLimit.MiddlewareKey(s.restKey, http.HandlerFunc(s.handleAlertsMute)))
 	mux.HandleFunc("GET /api/push/key", s.handlePushKey)
 	mux.Handle("POST /api/push/subscriptions", s.pushLimit.MiddlewareKey(s.restKey, http.HandlerFunc(s.handlePushSubscription)))
+	mux.Handle("POST /api/intake", s.alertLimit.MiddlewareKey(s.restKey, http.HandlerFunc(s.handleIntake)))
 	if cfg.Ops != nil {
 		cfg.Ops.Key = s.restKey
 		cfg.Ops.Gateway = func() ops.GatewayInfo {
@@ -728,6 +732,36 @@ func (s *Server) resolveAlertOwner(alertID string) string {
 	return a.Owner
 }
 
+// handleIntake pauses or resumes news intake from the globe page. Pausing
+// stops new articles and refuses every jev call; stored stories stay. The
+// trusted-origin guard and the anonymous session already wrap this route.
+func (s *Server) handleIntake(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.IntakeControl {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "intake control is disabled on this gateway"})
+		return
+	}
+	if session.IDFromRequest(r) == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "session unavailable"})
+		return
+	}
+	var in struct {
+		Paused *bool `json:"paused"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if in.Paused == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "paused (true or false) is required"})
+		return
+	}
+	if err := intake.Set(r.Context(), *in.Paused); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.log.Info("news intake switched from the globe page", "paused", *in.Paused)
+	writeJSON(w, http.StatusOK, map[string]any{"paused": intake.Paused()})
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -755,7 +789,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"snapshot_seq": s.hub.snapshotSeq(),
 		},
 		// The web app shows a paused banner and disables Follow next.
-		"intake": map[string]any{"paused": intake.Paused()},
+		"intake": map[string]any{"paused": intake.Paused(), "control": s.cfg.IntakeControl},
 	}
 	kv, err := s.cfg.Bus.KV(r.Context(), bus.KVBucketSourceHealth)
 	if err != nil {

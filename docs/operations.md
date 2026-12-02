@@ -198,7 +198,11 @@ make resume              # resume live intake
 make intake-status       # show the switch
 ```
 
-The **Pause news intake** button on `/ops` does the same. The switch lives in
+On the globe page, the **Pause jev** / **Resume jev** button in the top bar
+does the same (`POST /api/intake`). It is shown only when the gateway listens
+on loopback (the local default); set `DOR_INTAKE_UI_CONTROL=true` or `false`
+to override, and keep it off for a public gateway. The **Pause news intake**
+button on `/ops` does the same. The switch lives in
 the `publisher` KV bucket (`control.intake`), survives restarts and Start
 fresh, and every process re-reads it every 3 s. While paused the web app shows
 an **Intake paused** pill and disables **Follow next**; `make demo-check`

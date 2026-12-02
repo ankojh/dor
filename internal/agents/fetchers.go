@@ -18,6 +18,7 @@ import (
 
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/fetch"
+	"github.com/ankojh/dor/internal/intake"
 	"github.com/ankojh/dor/internal/pb/dorv1"
 	"github.com/ankojh/dor/internal/record"
 	"github.com/ankojh/dor/internal/sources"
@@ -239,6 +240,11 @@ func (r *fetcherRuntime) publishRaw(ctx context.Context, out *Emitter, subject s
 	}
 	if raw.Id == "" {
 		return false, errors.New("fetchers: raw article has no id")
+	}
+	// Paused intake publishes nothing. Returning "not published" keeps the
+	// item out of the seen store, so the feed re-offers it after resume.
+	if intake.Paused() {
+		return false, nil
 	}
 	data, err := proto.Marshal(raw)
 	if err != nil {

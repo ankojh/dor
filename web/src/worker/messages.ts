@@ -25,6 +25,8 @@ export type SourceHealth = {
   sourcesOk: number;
   sourcesTotal: number;
   detail: string;
+  /** True while news intake is paused on the server (no new articles, no jev spend). */
+  intakePaused?: boolean;
 };
 
 export type WorkerStatus = {

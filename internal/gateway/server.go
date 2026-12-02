@@ -28,6 +28,7 @@ import (
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/geo"
 	"github.com/ankojh/dor/internal/httpguard"
+	"github.com/ankojh/dor/internal/intake"
 	"github.com/ankojh/dor/internal/live"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/matcher"
@@ -753,6 +754,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"ring":         s.hub.ringLen(),
 			"snapshot_seq": s.hub.snapshotSeq(),
 		},
+		// The web app shows a paused banner and disables Follow next.
+		"intake": map[string]any{"paused": intake.Paused()},
 	}
 	kv, err := s.cfg.Bus.KV(r.Context(), bus.KVBucketSourceHealth)
 	if err != nil {

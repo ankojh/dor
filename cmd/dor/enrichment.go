@@ -16,6 +16,7 @@ import (
 	"github.com/ankojh/dor/internal/bus"
 	"github.com/ankojh/dor/internal/decide"
 	"github.com/ankojh/dor/internal/geo"
+	"github.com/ankojh/dor/internal/intake"
 	"github.com/ankojh/dor/internal/llm"
 	"github.com/ankojh/dor/internal/sources"
 	"github.com/ankojh/dor/internal/store"
@@ -60,7 +61,7 @@ func buildEnrichmentDeps(ctx context.Context, cfg config, b *bus.Bus, log *slog.
 	}
 	manager := newBudgetManager(ctx, b, budgetCfg, log)
 
-	if client, model, err := newJevClient(models, manager, log); err != nil {
+	if client, model, err := newJevClient(models, pausableBudget{manager}, log); err != nil {
 		log.Warn("jev client unavailable", "err", err)
 	} else if client != nil {
 		deps.Decider = client
@@ -131,6 +132,17 @@ func seedSources(ctx context.Context, st *store.Store, path string, log *slog.Lo
 		return
 	}
 	log.Info("sources seeded", "path", path, "count", len(records))
+}
+
+// pausableBudget refuses every jev call while news intake is paused, so
+// in-flight articles take the deterministic fallback and nothing is spent.
+type pausableBudget struct{ decide.Budget }
+
+func (p pausableBudget) Check(ctx context.Context, req budget.Request) (budget.Verdict, error) {
+	if intake.Paused() {
+		return budget.Verdict{Allowed: false, Reason: "news intake paused"}, nil
+	}
+	return p.Budget.Check(ctx, req)
 }
 
 // newJevClient picks the jev host from the key that is set. DOR_JEV_API_KEY

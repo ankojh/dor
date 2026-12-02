@@ -14,6 +14,7 @@ import (
 
 	"github.com/ankojh/dor/internal/activity"
 	"github.com/ankojh/dor/internal/bus"
+	"github.com/ankojh/dor/internal/intake"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/pb/dorv1"
 	"github.com/ankojh/dor/internal/publication"
@@ -578,6 +579,11 @@ func (c *publisherCore) expireLoop(ctx context.Context, interval time.Duration) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Paused intake freezes the globe: nothing new arrives, so
+			// nothing should expire or cool away underneath a demo either.
+			if intake.Paused() {
+				continue
+			}
 			c.expireStories(c.now())
 			c.coolStories(c.now())
 		}

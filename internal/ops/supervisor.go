@@ -12,6 +12,7 @@ import (
 	"github.com/ankojh/dor/config"
 	"github.com/ankojh/dor/internal/agents"
 	"github.com/ankojh/dor/internal/budget"
+	"github.com/ankojh/dor/internal/intake"
 )
 
 // Config tunes the Supervisor. Zero values use the plan defaults.
@@ -272,6 +273,7 @@ func (s *Supervisor) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	snap := s.snap
+	snap.IntakePaused = intake.Paused()
 	snap.Actions = append([]Action(nil), snap.Actions...)
 	snap.Agents = append([]AgentRow(nil), snap.Agents...)
 	snap.Alarms = append([]Alarm(nil), snap.Alarms...)
@@ -748,6 +750,20 @@ func (s *Supervisor) Control(ctx context.Context, action, agent string, value in
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 	now := s.now().UTC()
+	if action == "intake.pause" {
+		// value 1 pauses news intake (no new articles, no jev calls, stored
+		// stories stay visible); value 0 resumes it.
+		if value != 0 && value != 1 {
+			return "", fmt.Errorf("intake.pause value %d must be 0 (resume) or 1 (pause)", value)
+		}
+		if err := intake.Set(ctx, value == 1); err != nil {
+			return "", err
+		}
+		if value == 1 {
+			return "News intake paused: no new articles or jev calls; stored stories stay on the globe", nil
+		}
+		return "News intake resumed", nil
+	}
 	if s.dep.Runner == nil {
 		return "", errors.New("agent runner not wired")
 	}

@@ -23,6 +23,8 @@ func run(args []string) error {
 	switch args[0] {
 	case "run":
 		return runCommand(args[1:])
+	case "intake":
+		return intakeCommand(args[1:])
 	case "version", "--version", "-v":
 		fmt.Println(version)
 		return nil
@@ -40,6 +42,9 @@ func usage() {
 
 Usage:
   dor run [flags]     run agents (and the embedded bus in local mode)
+  dor intake pause|resume|status
+                      pause news intake on a running stack (no new articles,
+                      no jev calls; stored stories stay on the globe)
   dor version         print the version
 
 Run "dor run -h" for flags.

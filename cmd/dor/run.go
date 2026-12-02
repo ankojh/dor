@@ -30,6 +30,7 @@ import (
 	"github.com/ankojh/dor/internal/geo"
 	"github.com/ankojh/dor/internal/history"
 	"github.com/ankojh/dor/internal/httpguard"
+	"github.com/ankojh/dor/internal/intake"
 	"github.com/ankojh/dor/internal/maintenance"
 	"github.com/ankojh/dor/internal/matcher"
 	"github.com/ankojh/dor/internal/newsreset"
@@ -50,6 +51,7 @@ type config struct {
 	logLevel        string
 	maxAckPending   int
 	provision       bool
+	intakePaused    bool
 	shutdownTimeout time.Duration
 
 	sourcesFile          string
@@ -130,6 +132,7 @@ func runOnce(args []string) (resultErr error) {
 		logLevel:        envOr("DOR_LOG_LEVEL", "info"),
 		maxAckPending:   envIntOr("DOR_MAX_ACK_PENDING", bus.DefaultMaxAckPending),
 		provision:       envBoolOr("DOR_PROVISION", false),
+		intakePaused:    envBoolOr("DOR_INTAKE_PAUSED", false),
 		shutdownTimeout: envDurationOr("DOR_SHUTDOWN_TIMEOUT", 45*time.Second),
 
 		sourcesFile:          envOr("DOR_SOURCES_FILE", "deploy/sources/sources.yaml"),
@@ -199,6 +202,7 @@ func runOnce(args []string) (resultErr error) {
 	fs.StringVar(&cfg.logLevel, "log-level", cfg.logLevel, "log level: debug, info, warn, error")
 	fs.IntVar(&cfg.maxAckPending, "max-ack-pending", cfg.maxAckPending, "default consumer MaxAckPending")
 	fs.BoolVar(&cfg.provision, "provision", cfg.provision, "provision streams/KV on an external bus; embedded mode always provisions")
+	fs.BoolVar(&cfg.intakePaused, "intake-paused", cfg.intakePaused, "start with news intake paused: no new articles, no jev calls, stored stories stay visible")
 	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", cfg.shutdownTimeout, "total shutdown budget")
 	fs.StringVar(&cfg.sourcesFile, "sources-file", cfg.sourcesFile, "reviewed source seed list")
 	fs.StringVar(&cfg.recordDir, "record-dir", cfg.recordDir, "record the raw stream to <dir> (empty disables record mode)")
@@ -329,6 +333,18 @@ func runOnce(args []string) (resultErr error) {
 	}
 	var background sync.WaitGroup
 	defer func() { stop(); background.Wait() }()
+
+	// The news-intake pause switch is shared by fetchers, the jev budget and
+	// the publisher. Bind it before any agent starts so a paused stack never
+	// fetches or spends on startup.
+	if intakeKV, err := b.KV(ctx, bus.KVBucketPublisher); err == nil {
+		intake.Bind(ctx, intakeKV, cfg.intakePaused, logger)
+	} else {
+		logger.Warn("intake switch KV unavailable; pause is process-local", "err", err)
+		if cfg.intakePaused {
+			_ = intake.Set(ctx, true)
+		}
+	}
 
 	metrics := agents.NewMetrics()
 

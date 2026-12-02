@@ -13,7 +13,7 @@ COMPOSE := docker compose -f deploy/docker-compose.yml
 ENV_FILE := $(ROOT)/.env
 LOAD_ENV = set -a; [ -f "$(ENV_FILE)" ] && . "$(ENV_FILE)"; set +a;
 
-.PHONY: help build go-build run test test-race vet proto proto-check proto-golden web-install web-dev web-lint web-format-check web-typecheck web-test web-build dev dev-photon dev-down dev-reset ci test-echo-restart clean eval eval-collect eval-label llm-smoke sources-check demo-check replay
+.PHONY: help build go-build run test test-race vet proto proto-check proto-golden web-install web-dev web-lint web-format-check web-typecheck web-test web-build dev dev-photon dev-down dev-reset ci test-echo-restart clean eval eval-collect eval-label llm-smoke sources-check demo-check pause resume intake-status replay
 
 help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -27,8 +27,8 @@ go-build:
 	$(GO) build -o $(BIN)/replayer ./tools/replayer
 
 # Operator release/rollback hold: docs/operations.md#mandatory-gateway-and-web-worker-release-gate
-run: build ## Build and run dor (AGENTS=classify,plot; loads .env when present)
-	$(LOAD_ENV) ./$(BIN)/dor run --agents=$(or $(AGENTS),all)
+run: build ## Build and run dor (AGENTS=classify,plot; PAUSED=1 starts with news intake paused; loads .env)
+	$(LOAD_ENV) ./$(BIN)/dor run --agents=$(or $(AGENTS),all) $(if $(PAUSED),--intake-paused)
 
 replay: go-build ## Replay the latest recorded day at 10× into the local stack (DAY=, RATE=)
 	$(LOAD_ENV) ./$(BIN)/replayer -dir $${DOR_RECORD_DIR:?set DOR_RECORD_DIR} $(if $(DAY),-day $(DAY),) -rate $(or $(RATE),10)
@@ -111,6 +111,15 @@ llm-smoke: ## Verify Claude prompt caching; skips without ANTHROPIC_API_KEY
 
 sources-check: ## Fetch and verify every source in the seed list (network; JSON on stdout)
 	$(GO) run ./tools/feedcheck -sources deploy/sources/sources.yaml
+
+pause: build ## Pause news intake on the running stack: no new articles, no jev calls, globe stays
+	./$(BIN)/dor intake pause
+
+resume: build ## Resume news intake on the running stack
+	./$(BIN)/dor intake resume
+
+intake-status: build ## Show whether news intake is paused
+	./$(BIN)/dor intake status
 
 demo-check: ## Read-only preflight check that the local stack is ready to demo
 	$(GO) run ./tools/democheck $(DEMO_CHECK_ARGS)

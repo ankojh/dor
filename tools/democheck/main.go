@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -162,6 +163,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	wg.Wait()
 
+	// Paused intake is a deliberate demo mode: stale arrivals are expected and
+	// Follow next has nothing to follow, so it is a warning, not a NO-GO.
+	if intakePaused.Load() {
+		results[2] = checkResult{
+			Name:   "fresh arrivals",
+			Status: statusWarn,
+			Detail: "news intake paused: showing stored stories, no jev spend",
+			Hint:   "Follow next is disabled; run 'make resume' for live arrivals",
+		}
+	}
+
 	var goCount, warnCount, noGoCount int
 	for _, r := range results {
 		switch r.Status {
@@ -290,9 +302,15 @@ type gatewayHealthResp struct {
 		Ring        int    `json:"ring"`
 		SnapshotSeq uint64 `json:"snapshot_seq"`
 	} `json:"gateway"`
+	Intake struct {
+		Paused bool `json:"paused"`
+	} `json:"intake"`
 	Count int    `json:"count"`
 	Error string `json:"error"`
 }
+
+// intakePaused is set by checkGateway when /api/health reports paused intake.
+var intakePaused atomic.Bool
 
 func checkGateway(ctx context.Context, client *http.Client, gatewayURL string) checkResult {
 	name := "gateway up"
@@ -321,6 +339,7 @@ func checkGateway(ctx context.Context, client *http.Client, gatewayURL string) c
 		}
 	}
 	if parsed {
+		intakePaused.Store(payload.Intake.Paused)
 		return checkResult{
 			Name:   name,
 			Status: statusGo,

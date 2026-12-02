@@ -2538,6 +2538,23 @@ export function App() {
     },
   });
 
+  // Paused intake (server-side, no jev spend) means nothing new will arrive:
+  // Follow next has nothing to follow, so it is disabled with that reason.
+  const intakePaused = createMemo(() => health().intakePaused === true);
+  const followControlState = createMemo<FollowState>(() =>
+    intakePaused() && !followState().active
+      ? {
+          ...followState(),
+          phase: "unavailable",
+          unavailableReason:
+            "News intake is paused: showing stored stories with no model spend. Resume it from /ops or with make resume.",
+        }
+      : followState(),
+  );
+  createEffect(() => {
+    if (intakePaused() && untrack(followState).active) followController.cancelFollow();
+  });
+
   const tourPreview = createMemo(() => {
     globe();
     return tourController.previewStops(tourPins());
@@ -2830,6 +2847,15 @@ export function App() {
           <span class="app-connection-label">{liveLabel().charAt(0) + liveLabel().slice(1).toLowerCase()}
           {health().ok === false ? " · degraded" : ""} <span aria-hidden="true">⌄</span></span>
         </button>
+        <Show when={intakePaused()}>
+          <span
+            class="pill pill--warn intake-paused-pill"
+            role="status"
+            title="News intake is paused: no new articles and no model spend. Stored stories and relationships stay on the globe."
+          >
+            Intake paused
+          </span>
+        </Show>
         <label class={`search ${searchFocused() ? "focused" : ""}`}>
           <span aria-hidden="true">⌕</span>
           <input
@@ -2985,7 +3011,7 @@ export function App() {
             onClearPins={clearTourPins}
           />
           <FollowControl
-            state={followState()}
+            state={followControlState()}
             onStart={() => followController.startFollow()}
             onCancel={() => followController.cancelFollow()}
           />

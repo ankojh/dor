@@ -108,10 +108,12 @@ type BackpressureView struct {
 // Snapshot is the Supervisor's current view. Available is always true when a
 // supervisor is wired; the HTTP layer distinguishes an absent supervisor.
 type Snapshot struct {
-	GeneratedAt  string           `json:"generated_at"`
-	UptimeSec    float64          `json:"uptime_seconds"`
-	Agents       []AgentRow       `json:"agents"`
-	Budget       BudgetView       `json:"budget"`
+	GeneratedAt string     `json:"generated_at"`
+	UptimeSec   float64    `json:"uptime_seconds"`
+	Agents      []AgentRow `json:"agents"`
+	Budget      BudgetView `json:"budget"`
+	// IntakePaused is the news-intake pause switch (see package intake).
+	IntakePaused bool             `json:"intake_paused"`
 	Actions      []Action         `json:"actions"`
 	Alarms       []Alarm          `json:"alarms"`
 	Thresholds   Thresholds       `json:"thresholds"`

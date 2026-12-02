@@ -97,6 +97,7 @@
   summary { cursor: pointer; color: var(--text-3); font-family: var(--mono); font-size: 10.5px; }
   .toast { position: fixed; right: 18px; bottom: 18px; max-width: 360px; border: 1px solid var(--line); background: #081120; color: var(--text); padding: 10px 12px; border-radius: 10px; font-size: 12px; display: none; z-index: 10; }
   .toast.show { display: block; }
+  #intake-toggle.paused { border-color: #e0a84a; color: #e0a84a; }
   @media (max-width: 1050px) {
     .span4, .span6, .span8 { grid-column: span 12; }
   }
@@ -113,6 +114,7 @@
     <div class="right">
       <span class="pill"><span class="dot" id="health-dot"></span><span id="health-label">connecting</span></span>
       <span class="pill">auto refresh 3 s</span>
+      <button id="intake-toggle" title="Pausing stops new articles and every jev call; stored stories and relationships stay on the globe.">Pause news intake</button>
       <button id="refresh">Refresh now</button>
     </div>
   </header>
@@ -424,6 +426,16 @@
       " ms for " + Math.round((t.alarm_for_ms || 0) / 1000) + " s · GDELT backlog " + Math.round((t.backlog_for_ms || 0) / 1000) +
       " s · restart backoff " + Math.round((t.restart_backoff_min_ms || 0) / 1000) + "–" + Math.round((t.restart_backoff_max_ms || 0) / 1000) + " s.";
   };
+  let intakePaused = false;
+  const renderIntake = (sup) => {
+    const btn = $("intake-toggle");
+    if (!sup) { btn.disabled = true; return; }
+    intakePaused = !!sup.intake_paused;
+    btn.disabled = false;
+    btn.textContent = intakePaused ? "Resume news intake" : "Pause news intake";
+    btn.classList.toggle("paused", intakePaused);
+    if (intakePaused) $("health-label").textContent = "intake paused · no jev spend";
+  };
   const render = (d) => {
     $("generated").textContent = "sampled " + when(d.generated_at);
     const g = d.gateway || {};
@@ -439,6 +451,7 @@
     renderActions(sup);
     renderGDELT(sup);
     renderThresholds(sup);
+    renderIntake(sup);
   };
   let inFlight = false;
   const refresh = async () => {
@@ -468,6 +481,15 @@
       btn.disabled = false;
       refresh();
     });
+  });
+  $("intake-toggle").addEventListener("click", async () => {
+    const btn = $("intake-toggle");
+    btn.disabled = true;
+    try {
+      const r = await post("/api/ops/control", { action: "intake.pause", value: intakePaused ? 0 : 1 });
+      toast(r.message || (intakePaused ? "News intake resumed" : "News intake paused"));
+    } catch (e) { toast(String(e.message || e), true); }
+    refresh();
   });
   $("refresh").addEventListener("click", refresh);
   refresh();

@@ -179,6 +179,33 @@ The page reads real series; anything absent is shown as `—` and a banner names
 the missing surface. It does not synthesise a rate, percentile, budget or
 source state.
 
+## Pausing news intake (demo without model spend)
+
+Pausing news intake keeps the globe, its stories and relationships exactly as
+they are while spending nothing on jev:
+
+- fetchers stop publishing new articles (unpublished items are not marked
+  seen, so feeds re-offer them after resume);
+- every jev call is refused, so articles already in flight take the
+  deterministic fallback;
+- the publisher stops expiring and cooling stories, so nothing ages off the
+  globe during a demo.
+
+```bash
+make run PAUSED=1        # start paused (no startup backlog, no jev spend)
+make pause               # pause a running stack
+make resume              # resume live intake
+make intake-status       # show the switch
+```
+
+The **Pause news intake** button on `/ops` does the same. The switch lives in
+the `publisher` KV bucket (`control.intake`), survives restarts and Start
+fresh, and every process re-reads it every 3 s. While paused the web app shows
+an **Intake paused** pill and disables **Follow next**; `make demo-check`
+reports fresh arrivals as `WARN` instead of `NO-GO`. Tour, story panels and
+relationship arcs keep working. Story briefs and arc "why" explanations are
+Claude calls, still made on click and still under the daily budget.
+
 ## Before a demo
 
 Run the read-only preflight check once the local stack (`make dev`, `make run`,
